@@ -16,6 +16,13 @@ jobs:
         shell: powershell
         run: ./tests/Validate-Repo.ps1
 
+      - name: Run Pester tests
+        shell: pwsh
+        run: |
+          Install-Module Pester -MinimumVersion 6.0 -Scope CurrentUser -Force -SkipPublisherCheck
+          $result = Invoke-Pester -Path ./tests/WIMUtil.Core.Tests.ps1 -PassThru -Output Normal
+          if ($result.FailedCount -gt 0) { exit 1 }
+
       - name: Verify published raw URLs on main
         if: github.event_name == 'push' && github.ref == 'refs/heads/main'
         shell: powershell

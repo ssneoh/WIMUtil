@@ -9,6 +9,7 @@ $ErrorActionPreference = "Stop"
 
 $repoRoot = Split-Path -Parent $PSScriptRoot
 $scriptPath = Join-Path $repoRoot "src\WIMUtil.ps1"
+$coreModulePath = Join-Path $repoRoot "src\WIMUtil.Core.psm1"
 $xamlPath = Join-Path $repoRoot "xaml\WIMUtilGUI.xaml"
 $configPath = Join-Path $repoRoot "config\wimutil-settings.json"
 $oscdimgPath = Join-Path $repoRoot "assets\executables\oscdimg.exe"
@@ -40,7 +41,7 @@ function Get-BytesSha256 {
 }
 
 # 1. Required files exist
-foreach ($requiredFile in @($scriptPath, $xamlPath, $configPath, $oscdimgPath)) {
+foreach ($requiredFile in @($scriptPath, $coreModulePath, $xamlPath, $configPath, $oscdimgPath)) {
     if (Test-Path -Path $requiredFile) {
         Add-Pass "File exists: $($requiredFile.Substring($repoRoot.Length + 1))"
     }
@@ -54,16 +55,19 @@ if ($failures.Count -gt 0) {
     exit 1
 }
 
-# 2. PowerShell syntax check for the main script
-$tokens = $null
-$parseErrors = $null
-[System.Management.Automation.Language.Parser]::ParseFile($scriptPath, [ref]$tokens, [ref]$parseErrors) | Out-Null
-if ($parseErrors.Count -gt 0) {
-    $errorSummary = ($parseErrors | ForEach-Object { "L$($_.Extent.StartLineNumber): $($_.Message)" }) -join "; "
-    Add-Failure "src/WIMUtil.ps1 has syntax errors: $errorSummary"
-}
-else {
-    Add-Pass "src/WIMUtil.ps1 parses without syntax errors"
+# 2. PowerShell syntax check for the main script and core module
+foreach ($psFile in @($scriptPath, $coreModulePath)) {
+    $relativePath = $psFile.Substring($repoRoot.Length + 1)
+    $tokens = $null
+    $parseErrors = $null
+    [System.Management.Automation.Language.Parser]::ParseFile($psFile, [ref]$tokens, [ref]$parseErrors) | Out-Null
+    if ($parseErrors.Count -gt 0) {
+        $errorSummary = ($parseErrors | ForEach-Object { "L$($_.Extent.StartLineNumber): $($_.Message)" }) -join "; "
+        Add-Failure "$relativePath has syntax errors: $errorSummary"
+    }
+    else {
+        Add-Pass "$relativePath parses without syntax errors"
+    }
 }
 
 # 3. XAML is well-formed XML
@@ -85,7 +89,7 @@ catch {
 }
 
 if ($config) {
-    foreach ($key in @('xamlUrl', 'xamlHash', 'oscdimgURL', 'expectedHash')) {
+    foreach ($key in @('xamlUrl', 'xamlHash', 'oscdimgURL', 'expectedHash', 'coreModuleUrl', 'coreModuleHash')) {
         if ($config.$key) {
             Add-Pass "Config key present: $key"
         }
@@ -94,14 +98,14 @@ if ($config) {
         }
     }
 
-    foreach ($hashKey in @('xamlHash', 'expectedHash')) {
+    foreach ($hashKey in @('xamlHash', 'expectedHash', 'coreModuleHash')) {
         if ($config.$hashKey -and $config.$hashKey -notmatch '^[0-9A-Fa-f]{64}$') {
             Add-Failure "Config value $hashKey is not a valid SHA-256 hex string"
         }
     }
 
     # 5. URL ownership: runtime assets must be served by this fork
-    foreach ($urlKey in @('xamlUrl', 'oscdimgURL')) {
+    foreach ($urlKey in @('xamlUrl', 'oscdimgURL', 'coreModuleUrl')) {
         $url = $config.$urlKey
         if ($url -and $url.StartsWith($expectedRepoPrefix, [System.StringComparison]::OrdinalIgnoreCase)) {
             Add-Pass "$urlKey points at ssneoh/WIMUtil main: $url"
@@ -112,25 +116,25 @@ if ($config) {
     }
 
     # 6. Local asset hashes match the configuration
-    $localXamlHash = (Get-FileHash -Path $xamlPath -Algorithm SHA256).Hash
-    if ($config.xamlHash -and $localXamlHash -eq $config.xamlHash) {
-        Add-Pass "xaml/WIMUtilGUI.xaml SHA-256 matches config xamlHash"
-    }
-    else {
-        Add-Failure "xaml/WIMUtilGUI.xaml SHA-256 ($localXamlHash) does not match config xamlHash ($($config.xamlHash))"
-    }
-
-    $localOscdimgHash = (Get-FileHash -Path $oscdimgPath -Algorithm SHA256).Hash
-    if ($config.expectedHash -and $localOscdimgHash -eq $config.expectedHash) {
-        Add-Pass "assets/executables/oscdimg.exe SHA-256 matches config expectedHash"
-    }
-    else {
-        Add-Failure "assets/executables/oscdimg.exe SHA-256 ($localOscdimgHash) does not match config expectedHash ($($config.expectedHash))"
+    $localAssets = @(
+        @{ Key = 'xamlHash'; Path = $xamlPath; Label = 'xaml/WIMUtilGUI.xaml' },
+        @{ Key = 'coreModuleHash'; Path = $coreModulePath; Label = 'src/WIMUtil.Core.psm1' },
+        @{ Key = 'expectedHash'; Path = $oscdimgPath; Label = 'assets/executables/oscdimg.exe' }
+    )
+    foreach ($asset in $localAssets) {
+        $localHash = (Get-FileHash -Path $asset.Path -Algorithm SHA256).Hash
+        $configHash = $config.($asset.Key)
+        if ($configHash -and $localHash -eq $configHash) {
+            Add-Pass "$($asset.Label) SHA-256 matches config $($asset.Key)"
+        }
+        else {
+            Add-Failure "$($asset.Label) SHA-256 ($localHash) does not match config $($asset.Key) ($configHash)"
+        }
     }
 }
 
 # 7. No upstream WIMUtil repository URLs remain in runtime files
-foreach ($runtimeFile in @($scriptPath, $configPath)) {
+foreach ($runtimeFile in @($scriptPath, $coreModulePath, $configPath)) {
     $content = Get-Content -Path $runtimeFile -Raw
     if ($content -match 'memstechtips/WIMUtil') {
         Add-Failure "Upstream WIMUtil repository reference found in $($runtimeFile.Substring($repoRoot.Length + 1))"
@@ -145,8 +149,9 @@ if ($CheckUrls -and $config) {
     $configUrl = "https://raw.githubusercontent.com/ssneoh/WIMUtil/main/config/wimutil-settings.json"
     $urlChecks = @(
         @{ Name = 'config'; Url = $configUrl },
-        @{ Name = 'xaml'; Url = $config.xamlUrl },
-        @{ Name = 'oscdimg'; Url = $config.oscdimgURL }
+        @{ Name = 'xaml'; Url = $config.xamlUrl; HashKey = 'xamlHash'; Label = 'XAML' },
+        @{ Name = 'core'; Url = $config.coreModuleUrl; HashKey = 'coreModuleHash'; Label = 'core module' },
+        @{ Name = 'oscdimg'; Url = $config.oscdimgURL; HashKey = 'expectedHash'; Label = 'oscdimg' }
     )
 
     foreach ($urlCheck in $urlChecks) {
@@ -168,32 +173,26 @@ if ($CheckUrls -and $config) {
 
         if ($downloadedBytes) {
             Add-Pass "Live URL reachable: $($urlCheck.Name)"
-            if ($urlCheck.Name -eq 'xaml') {
+            if ($urlCheck.HashKey) {
                 $remoteHash = Get-BytesSha256 -Bytes $downloadedBytes
-                if ($remoteHash -eq $config.xamlHash) {
-                    Add-Pass "Live XAML SHA-256 matches config xamlHash"
+                $expectedHash = $config.($urlCheck.HashKey)
+                if ($remoteHash -eq $expectedHash) {
+                    Add-Pass "Live $($urlCheck.Label) SHA-256 matches config $($urlCheck.HashKey)"
                 }
                 else {
-                    Add-Failure "Live XAML SHA-256 ($remoteHash) does not match config xamlHash ($($config.xamlHash))"
-                }
-            }
-            elseif ($urlCheck.Name -eq 'oscdimg') {
-                $remoteHash = Get-BytesSha256 -Bytes $downloadedBytes
-                if ($remoteHash -eq $config.expectedHash) {
-                    Add-Pass "Live oscdimg SHA-256 matches config expectedHash"
-                }
-                else {
-                    Add-Failure "Live oscdimg SHA-256 ($remoteHash) does not match config expectedHash ($($config.expectedHash))"
+                    Add-Failure "Live $($urlCheck.Label) SHA-256 ($remoteHash) does not match config $($urlCheck.HashKey) ($expectedHash)"
                 }
             }
             elseif ($urlCheck.Name -eq 'config') {
                 try {
                     $remoteConfig = ([System.Text.Encoding]::UTF8.GetString($downloadedBytes)) | ConvertFrom-Json
-                    if ($remoteConfig.xamlHash -eq $config.xamlHash -and $remoteConfig.expectedHash -eq $config.expectedHash -and $remoteConfig.xamlUrl -eq $config.xamlUrl -and $remoteConfig.oscdimgURL -eq $config.oscdimgURL) {
+                    $configFields = @('xamlUrl', 'xamlHash', 'oscdimgURL', 'expectedHash', 'coreModuleUrl', 'coreModuleHash')
+                    $mismatchedFields = @($configFields | Where-Object { $remoteConfig.$_ -ne $config.$_ })
+                    if ($mismatchedFields.Count -eq 0) {
                         Add-Pass "Live config matches local config"
                     }
                     else {
-                        Add-Failure "Live config on main differs from local config"
+                        Add-Failure "Live config on main differs from local config: $($mismatchedFields -join ', ')"
                     }
                 }
                 catch {

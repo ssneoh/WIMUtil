@@ -84,16 +84,20 @@ Once your bootable ISO is created, it can be used to install Windows on a Virtua
 
 | Path | Description |
 | --- | --- |
-| `src/WIMUtil.ps1` | Main PowerShell script: configuration loading, WPF GUI logic, and wizard functions |
+| `src/WIMUtil.ps1` | Main PowerShell script: bootstrap (configuration, hash checks, module loading), WPF GUI logic, and wizard flow |
+| `src/WIMUtil.Core.psm1` | Core logic module: hashing, DISM wrappers, driver staging and offline image injection, ISO argument building |
 | `xaml/WIMUtilGUI.xaml` | GUI layout, downloaded at runtime |
-| `config/wimutil-settings.json` | Per-branch URLs for the XAML and `oscdimg.exe`, plus the expected SHA-256 hash |
+| `config/wimutil-settings.json` | URLs and expected SHA-256 hashes for the XAML GUI, `WIMUtil.Core.psm1`, and `oscdimg.exe` |
 | `assets/executables/oscdimg.exe` | Bundled copy of Microsoft's `oscdimg.exe` |
+| `tests/Validate-Repo.ps1` | Offline repository validation (syntax, config keys, hashes, URL ownership) and optional live URL checks |
+| `tests/WIMUtil.Core.Tests.ps1` | Pester tests for `WIMUtil.Core.psm1` |
 
 ## Development Notes 🛠️
 
-- The script fetches its configuration, XAML GUI, and `oscdimg.exe` from `ssneoh/WIMUtil` on the branch being run (`main` by default). To test another branch or a local configuration file, run the script with `-Branch <name>` or `-ConfigUrl <path-or-url>`.
-- `config/wimutil-settings.json` contains the URLs for the XAML GUI and `oscdimg.exe`, the expected SHA-256 hash of each file (`xamlHash`, `expectedHash`), and is verified before use. Whenever `xaml/WIMUtilGUI.xaml` or `assets/executables/oscdimg.exe` changes, update the matching hash in the same commit.
-- Run `tests/Validate-Repo.ps1` locally before committing to check script syntax, configuration keys, file hashes, and that no upstream WIMUtil URLs remain.
+- The script fetches its configuration, XAML GUI, core module, and `oscdimg.exe` from `ssneoh/WIMUtil` on the branch being run (`main` by default). To test another branch or a local configuration file, run the script with `-Branch <name>` or `-ConfigUrl <path-or-url>`.
+- When the script is run from a checkout (`src\WIMUtil.ps1`), the local `src\WIMUtil.Core.psm1` is loaded; when run remotely via `irm ... | iex`, the core module is downloaded. In both cases the module's SHA-256 is verified against `coreModuleHash` before it is imported.
+- `config/wimutil-settings.json` contains the URLs and expected SHA-256 hashes for the XAML GUI, the core module, and `oscdimg.exe` (`xamlHash`, `coreModuleHash`, `expectedHash`). Whenever `xaml/WIMUtilGUI.xaml`, `src/WIMUtil.Core.psm1`, or `assets/executables/oscdimg.exe` changes, update the matching hash in the same commit.
+- Run `tests/Validate-Repo.ps1` locally before committing to check script syntax, configuration keys, file hashes, and that no upstream WIMUtil URLs remain. Run `tests/WIMUtil.Core.Tests.ps1` with Pester (PowerShell 7 recommended) to test the core module.
 - Driver actions run `dism.exe` and require Administrator rights. Offline injection targets `sources\install.wim` (converting `install.esd` first) for every image index. Drivers added from a folder are also staged at the media root in `$WinpeDriver$` so Windows Setup can detect storage and network hardware before installation; `sources\boot.wim` itself is not modified.
 
 ## Original Project & Community

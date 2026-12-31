@@ -1,4 +1,4 @@
-param(
+﻿param(
     [string]$Branch = "main",
     [string]$ConfigUrl
 )
@@ -43,6 +43,20 @@ function SetStatusText {
     $textBlock.Value.Foreground = $color
 }
 
+function Get-BytesSha256Hex {
+    param (
+        [byte[]]$Bytes
+    )
+
+    $sha = [System.Security.Cryptography.SHA256]::Create()
+    try {
+        return ([BitConverter]::ToString($sha.ComputeHash($Bytes)) -replace '-', '')
+    }
+    finally {
+        $sha.Dispose()
+    }
+}
+
 $script:currentScreenIndex = 1
 
 # Fix Internet Explorer Engine is Missing to Ensure GUI Launches
@@ -84,16 +98,58 @@ $xamlUrl = $config.xamlUrl
 $xamlHash = $config.xamlHash
 $oscdimgURL = $config.oscdimgURL
 $expectedHash = $config.expectedHash
+$coreModuleUrl = $config.coreModuleUrl
+$coreModuleHash = $config.coreModuleHash
 
 # Validate that required keys are present in the configuration
 $missingSettings = @()
-foreach ($settingName in @('xamlUrl', 'xamlHash', 'oscdimgURL', 'expectedHash')) {
+foreach ($settingName in @('xamlUrl', 'xamlHash', 'oscdimgURL', 'expectedHash', 'coreModuleUrl', 'coreModuleHash')) {
     if (-not $config.$settingName) {
         $missingSettings += $settingName
     }
 }
 if ($missingSettings.Count -gt 0) {
     Write-Host "Configuration file is missing required settings: $($missingSettings -join ', '). Exiting script." -ForegroundColor Red
+    exit 1
+}
+
+# Load the core module (local file when running from a checkout, otherwise downloaded and hash-verified)
+try {
+    $localModulePath = $null
+    if ($PSScriptRoot) {
+        $localModulePath = Join-Path -Path $PSScriptRoot -ChildPath 'WIMUtil.Core.psm1'
+    }
+
+    if ($localModulePath -and (Test-Path -LiteralPath $localModulePath)) {
+        $moduleBytes = [System.IO.File]::ReadAllBytes((Resolve-Path -LiteralPath $localModulePath).Path)
+        $moduleSource = $localModulePath
+    }
+    else {
+        if ($coreModuleUrl -notmatch '^https?://') {
+            throw "Core module URL is not a valid HTTP(S) URL: $coreModuleUrl"
+        }
+        $webClient = New-Object System.Net.WebClient
+        $moduleBytes = $webClient.DownloadData($coreModuleUrl)
+        $moduleSource = $coreModuleUrl
+    }
+
+    $actualModuleHash = Get-BytesSha256Hex -Bytes $moduleBytes
+    if ($actualModuleHash -ne $coreModuleHash) {
+        throw "Core module hash mismatch! Expected: $coreModuleHash Actual: $actualModuleHash"
+    }
+
+    $tempModulePath = Join-Path -Path ([System.IO.Path]::GetTempPath()) -ChildPath ("WIMUtil.Core-{0}.psm1" -f [guid]::NewGuid().ToString('N'))
+    [System.IO.File]::WriteAllBytes($tempModulePath, $moduleBytes)
+    try {
+        Import-Module -Name $tempModulePath -Force -DisableNameChecking -ErrorAction Stop
+    }
+    finally {
+        Remove-Item -Path $tempModulePath -Force -ErrorAction SilentlyContinue
+    }
+    Write-Host "Core module loaded successfully from $moduleSource." -ForegroundColor Green
+}
+catch {
+    Write-Host "Error loading core module: $($_.Exception.Message)" -ForegroundColor Red
     exit 1
 }
 
@@ -112,14 +168,7 @@ catch {
 }
 
 # Verify the SHA-256 hash of the downloaded XAML before loading it
-$sha256 = [System.Security.Cryptography.SHA256]::Create()
-try {
-    $actualXamlHash = ([BitConverter]::ToString($sha256.ComputeHash($xamlBytes)) -replace '-', '')
-}
-finally {
-    $sha256.Dispose()
-}
-
+$actualXamlHash = Get-BytesSha256Hex -Bytes $xamlBytes
 if ($actualXamlHash -ne $xamlHash) {
     Write-Host "XAML hash mismatch! Downloaded XAML may not be from $RepoOwner/$RepoName." -ForegroundColor Red
     Write-Host "Expected Hash: $xamlHash"
@@ -311,17 +360,6 @@ if ($readerOperationSuccessful) {
             Write-Host "User canceled the cleanup process. Returning to the application."
         }
     }
-    
-    # Helper Functions
-    function QuotePath {
-        param (
-            [string]$Path
-        )
-        if ($Path -match '\s' -and $Path -notmatch '^".*"$') {
-            return '"' + $Path + '"'
-        }
-        return $Path
-    }      
     
     function UpdateStartISOExtractionButtonState {
         if ($Script:SelectedISO -and $Script:WorkingDirectory) {
@@ -601,100 +639,26 @@ if ($readerOperationSuccessful) {
     }
     
     
-    function Invoke-DismCommand {
-        param (
-            [string]$Arguments
-        )
-
-        Write-Host "Executing DISM command: dism $Arguments"
-        $process = Start-Process -FilePath 'dism.exe' -ArgumentList $Arguments -NoNewWindow -Wait -PassThru
-        return $process.ExitCode
-    }
-
-    function Test-DismSuccess {
-        param (
-            [int]$ExitCode
-        )
-
-        # 0 = success, 3010 = success but a reboot is required to complete the operation
-        return ($ExitCode -eq 0 -or $ExitCode -eq 3010)
-    }
-
-    function Get-WimImageIndexes {
-        param (
-            [string]$ImageFile
-        )
-
-        if (-not (Test-Path -Path $ImageFile)) {
-            return @()
-        }
-
-        $output = & dism.exe /English /Get-WimInfo "/WimFile:$ImageFile" 2>&1
-        $exitCode = $LASTEXITCODE
-        if ($exitCode -ne 0) {
-            Write-Host "DISM failed to read image information from $ImageFile (exit code $exitCode): $($output -join [Environment]::NewLine)"
-            return @()
-        }
-
-        $indexes = @()
-        foreach ($line in $output) {
-            if (([string]$line) -match '^\s*Index\s*:\s*(\d+)') {
-                $indexes += [int]$Matches[1]
-            }
-        }
-        return $indexes
-    }
-
     function ExportDrivers {
-        # Validate that the working directory is set and exists
-        if (-not $Script:WorkingDirectory -or -not (Test-Path -Path $Script:WorkingDirectory)) {
+        if (-not $Script:WorkingDirectory -or -not (Test-Path -LiteralPath $Script:WorkingDirectory)) {
             $message = "Error: Working directory is not set or does not exist. Please select and extract a Windows ISO first."
             SetStatusText -message $message -color $Script:ErrorColor -textBlock ([ref]$AddDriversStatusText)
             Write-Error $message
             return $false
         }
 
-        if (-not (Get-Command 'dism' -ErrorAction SilentlyContinue)) {
-            $message = "DISM is not available. Please ensure it is installed."
-            SetStatusText -message $message -color $Script:ErrorColor -textBlock ([ref]$AddDriversStatusText)
-            Write-Error $message
-            return $false
-        }
-
-        # Construct the DriversDir path with literal $OEM$ and $1
-        $DriversDir = Join-Path -Path $Script:WorkingDirectory -ChildPath 'Sources\$OEM$\$1\Drivers'
-
+        $driversDir = Get-WimUtilDriversDirectory -WorkingDirectory $Script:WorkingDirectory
         try {
-            # Ensure the target directory exists, create it if necessary
-            if (-not (Test-Path -Path $DriversDir)) {
-                Write-Host "Directory does not exist. Creating directory: $DriversDir"
-                New-Item -ItemType Directory -Path $DriversDir -Force | Out-Null
-            }
-            else {
-                Write-Host "Directory already exists: $DriversDir"
-            }
-
-            # Notify the user about the export process
             SetStatusText -message "Exporting drivers from the current Windows installation, please wait..." -color $Script:NeutralColor -textBlock ([ref]$AddDriversStatusText)
             RefreshGUI
-            Write-Host "Exporting drivers to $DriversDir, please wait..."
-
-            # Quote the DriversDir path to handle spaces
-            $quotedDriversDir = QuotePath -Path $DriversDir
-            $dismCommand = "/English /Online /Export-Driver /Destination:$quotedDriversDir"
-            $exitCode = Invoke-DismCommand -Arguments $dismCommand
-            if (-not (Test-DismSuccess -ExitCode $exitCode)) {
-                throw "DISM exited with code $exitCode while exporting drivers."
-            }
-
-            # Notify the user about successful completion
+            Write-Host "Exporting drivers to $driversDir, please wait..."
+            Export-WimUtilOnlineDrivers -Destination $driversDir | Out-Null
             SetStatusText -message "Drivers exported successfully. Click Next to Continue." -color $Script:SuccessColor -textBlock ([ref]$AddDriversStatusText)
-            Write-Host "Drivers exported successfully to $DriversDir."
+            Write-Host "Drivers exported successfully to $driversDir."
             RefreshGUI
             return $true
         }
         catch {
-            # Handle any errors during the process
             $errorMessage = "Error exporting drivers: $($_.Exception.Message)"
             SetStatusText -message $errorMessage -color $Script:ErrorColor -textBlock ([ref]$AddDriversStatusText)
             Write-Error $errorMessage
@@ -703,369 +667,36 @@ if ($readerOperationSuccessful) {
         }
     }
 
-    function ConvertEsdToWim {
-        param (
-            [string]$ImageFile
-        )
-
-        if ($ImageFile -notmatch '\.esd$') {
-            # If the file is not .esd, return it unmodified
-            Write-Host "Debug: Returning original ImageFile path: $ImageFile"
-            return $ImageFile
-        }
-
-        $convertedWimFile = [System.IO.Path]::ChangeExtension($ImageFile, '.wim')
-
-        # Remove a leftover WIM from an earlier failed conversion
-        if (Test-Path -Path $convertedWimFile) {
-            Remove-Item -Path $convertedWimFile -Force -ErrorAction SilentlyContinue
-        }
-
-        $indexes = @(Get-WimImageIndexes -ImageFile $ImageFile)
-        if ($indexes.Count -eq 0) {
-            $message = "Unable to determine the image indexes in $ImageFile. Conversion to WIM was skipped."
-            SetStatusText -message $message -color $Script:ErrorColor -textBlock ([ref]$AddDriversStatusText)
-            Write-Error $message
-            return $null
-        }
-
-        $quotedImageFile = QuotePath -Path $ImageFile
-        $quotedConvertedWimFile = QuotePath -Path $convertedWimFile
-        $position = 0
-
-        foreach ($index in $indexes) {
-            $position++
-            SetStatusText -message "Converting ESD to WIM (index $index, $position of $($indexes.Count)). This might take a while, please wait..." -color $Script:NeutralColor -textBlock ([ref]$AddDriversStatusText)
-            RefreshGUI
-            Write-Host "Exporting image index $index from $ImageFile to $convertedWimFile"
-
-            $dismCommand = "/English /Export-Image /SourceImageFile:$quotedImageFile /SourceIndex:$index /DestinationImageFile:$quotedConvertedWimFile /Compress:recovery /CheckIntegrity"
-            $exitCode = Invoke-DismCommand -Arguments $dismCommand
-            if (-not (Test-DismSuccess -ExitCode $exitCode)) {
-                if (Test-Path -Path $convertedWimFile) {
-                    Remove-Item -Path $convertedWimFile -Force -ErrorAction SilentlyContinue
-                }
-                $message = "Error during ESD-to-WIM conversion (DISM exit code $exitCode, image index $index)."
-                SetStatusText -message $message -color $Script:ErrorColor -textBlock ([ref]$AddDriversStatusText)
-                Write-Error $message
-                return $null
-            }
-        }
-
-        Write-Host "Conversion completed successfully."
-        SetStatusText -message "Conversion completed successfully." -color $Script:SuccessColor -textBlock ([ref]$AddDriversStatusText)
-
-        # Remove the original .esd file only after every index converted successfully
-        try {
-            Remove-Item -Path $ImageFile -Force -ErrorAction Stop
-            Write-Host "Original .esd file deleted successfully."
-        }
-        catch {
-            Write-Host "Warning: could not delete the original .esd file: $($_.Exception.Message)"
-        }
-
-        Write-Host "Debug: Returning converted WIM file path: $convertedWimFile"
-        return $convertedWimFile
-    }
-    
-    function MountWimImage {
-        param (
-            [string]$WimFile,
-            [string]$MountDir,
-            [int]$Index = 1
-        )
-    
-        if (-not (Get-Command 'dism' -ErrorAction SilentlyContinue)) {
-            $message = "DISM is not available. Please ensure it is installed."
-            Write-Error $message
-            SetStatusText -message $message -color $Script:ErrorColor -textBlock ([ref]$AddDriversStatusText)
-            return $false
-        }
-    
-        # Verify that the WIM file exists
-        if ($WimFile -isnot [string] -or -not $WimFile -or !(Test-Path -Path $WimFile)) {
-            $message = "Error: WIM file not found at $WimFile"
-            Write-Error $message
-            SetStatusText -message $message -color $Script:ErrorColor -textBlock ([ref]$AddDriversStatusText)
-            return $false
-        }
-    
-        # Ensure the mount directory exists and is empty
-        if (!(Test-Path -Path $MountDir)) {
-            New-Item -ItemType Directory -Path $MountDir -Force | Out-Null
-        }
-        elseif (Get-ChildItem -Path $MountDir -Force -ErrorAction SilentlyContinue) {
-            $message = "Error: mount directory is not empty: $MountDir"
-            Write-Error $message
-            SetStatusText -message $message -color $Script:ErrorColor -textBlock ([ref]$AddDriversStatusText)
-            return $false
-        }
-    
-        try {
-            # Properly quote paths
-            $quotedWimFile = QuotePath -Path $WimFile
-            $quotedMountDir = QuotePath -Path $MountDir
-    
-            SetStatusText -message "Mounting WIM image (index $Index)..." -color $Script:NeutralColor -textBlock ([ref]$AddDriversStatusText)
-            RefreshGUI
-
-            $dismCommand = "/English /Mount-Wim /WimFile:$quotedWimFile /Index:$Index /MountDir:$quotedMountDir"
-            $exitCode = Invoke-DismCommand -Arguments $dismCommand
-            if (-not (Test-DismSuccess -ExitCode $exitCode)) {
-                $message = "Error during WIM mounting (DISM exit code $exitCode, image index $Index)."
-                Write-Error $message
-                SetStatusText -message $message -color $Script:ErrorColor -textBlock ([ref]$AddDriversStatusText)
-                return $false
-            }
-    
-            Write-Host "WIM mounted successfully."
-            SetStatusText -message "WIM mounted successfully." -color $Script:SuccessColor -textBlock ([ref]$AddDriversStatusText)
-            RefreshGUI
-            return $true
-        }
-        catch {
-            $message = "Error during WIM mounting: $($_.Exception.Message)"
-            Write-Error $message
-            SetStatusText -message $message -color $Script:ErrorColor -textBlock ([ref]$AddDriversStatusText)
-            return $false
-        }
-    }
-
-    function AddDriversToDriverStore {
-        param (
-            [string]$DriverPath,
-            [string]$MountDir
-        )
-
-        if (-not (Get-Command 'dism' -ErrorAction SilentlyContinue)) {
-            $message = "DISM is not available. Please ensure it is installed."
-            Write-Error $message
-            SetStatusText -message $message -color $Script:ErrorColor -textBlock ([ref]$AddDriversStatusText)
-            return $false
-        }
-
-        if (-not (Test-Path -Path $DriverPath)) {
-            $message = "Driver path not found: $DriverPath"
-            Write-Error $message
-            SetStatusText -message $message -color $Script:ErrorColor -textBlock ([ref]$AddDriversStatusText)
-            return $false
-        }
-    
-        try {
-            $quotedDriverPath = QuotePath -Path $DriverPath
-            $quotedMountDir = QuotePath -Path $MountDir
-    
-            Write-Host "Adding drivers from $DriverPath to the Driver Store in $MountDir..."
-            SetStatusText -message "Adding drivers to the Driver Store..." -color $Script:NeutralColor -textBlock ([ref]$AddDriversStatusText)
-            RefreshGUI
-
-            $dismCommand = "/English /Image:$quotedMountDir /Add-Driver /Driver:$quotedDriverPath /Recurse"
-            $exitCode = Invoke-DismCommand -Arguments $dismCommand
-            if (-not (Test-DismSuccess -ExitCode $exitCode)) {
-                $message = "Error adding drivers to the Driver Store (DISM exit code $exitCode)."
-                Write-Error $message
-                SetStatusText -message $message -color $Script:ErrorColor -textBlock ([ref]$AddDriversStatusText)
-                return $false
-            }
-    
-            Write-Host "Drivers added to the Driver Store successfully."
-            SetStatusText -message "Drivers added to the Driver Store successfully." -color $Script:SuccessColor -textBlock ([ref]$AddDriversStatusText)
-            RefreshGUI
-            return $true
-        }
-        catch {
-            $message = "Error adding drivers to the Driver Store: $($_.Exception.Message)"
-            Write-Error $message
-            SetStatusText -message $message -color $Script:ErrorColor -textBlock ([ref]$AddDriversStatusText)
-            return $false
-        }
-    }
-    
-    function CommitAndUnmountWim {
-        param (
-            [string]$MountDir
-        )
-    
-        if (-not (Get-Command 'dism' -ErrorAction SilentlyContinue)) {
-            $message = "DISM is not available. Please ensure it is installed."
-            Write-Error $message
-            SetStatusText -message $message -color $Script:ErrorColor -textBlock ([ref]$AddDriversStatusText)
-            return $false
-        }
-    
-        try {
-            $quotedMountDir = QuotePath -Path $MountDir
-    
-            Write-Host "Committing changes and unmounting WIM image..."
-            SetStatusText -message "Committing changes and unmounting WIM image..." -color $Script:NeutralColor -textBlock ([ref]$AddDriversStatusText)
-            RefreshGUI
-
-            $dismCommand = "/English /Unmount-Wim /MountDir:$quotedMountDir /Commit"
-            $exitCode = Invoke-DismCommand -Arguments $dismCommand
-            if (-not (Test-DismSuccess -ExitCode $exitCode)) {
-                $message = "Error committing and unmounting WIM image (DISM exit code $exitCode)."
-                Write-Error $message
-                SetStatusText -message $message -color $Script:ErrorColor -textBlock ([ref]$AddDriversStatusText)
-                return $false
-            }
-    
-            Write-Host "WIM image unmounted and changes committed successfully."
-            SetStatusText -message "WIM image unmounted and changes committed successfully." -color $Script:SuccessColor -textBlock ([ref]$AddDriversStatusText)
-            RefreshGUI
-            return $true
-        }
-        catch {
-            $message = "Error unmounting WIM image: $($_.Exception.Message)"
-            Write-Error $message
-            SetStatusText -message $message -color $Script:ErrorColor -textBlock ([ref]$AddDriversStatusText)
-            return $false
-        }
-    }
-
-    function Dismount-WimImage {
-        param (
-            [string]$MountDir,
-            [switch]$Discard
-        )
-
-        if (-not (Get-Command 'dism' -ErrorAction SilentlyContinue)) {
-            return $false
-        }
-
-        $mode = if ($Discard) { "/Discard" } else { "/Commit" }
-        try {
-            $quotedMountDir = QuotePath -Path $MountDir
-            Write-Host "Unmounting WIM image ($mode)..."
-            $dismCommand = "/English /Unmount-Wim /MountDir:$quotedMountDir $mode"
-            $exitCode = Invoke-DismCommand -Arguments $dismCommand
-            return (Test-DismSuccess -ExitCode $exitCode)
-        }
-        catch {
-            Write-Host "Error unmounting WIM image: $($_.Exception.Message)"
-            return $false
-        }
-    }
-    
     function Add-DriversToInstallImage {
         param (
             [string]$DriversDir
         )
 
-        # Validate prerequisites
-        if (-not $Script:WorkingDirectory -or -not (Test-Path -Path $Script:WorkingDirectory)) {
-            $message = "Error: Working directory is not set or does not exist. Please select and extract a Windows ISO first."
+        try {
+            $onStatus = {
+                param($Message)
+                SetStatusText -message $Message -color $Script:NeutralColor -textBlock ([ref]$AddDriversStatusText)
+                RefreshGUI
+            }
+            return Invoke-WimUtilInstallImageInjection -WorkingDirectory $Script:WorkingDirectory -DriversDir $DriversDir -OnStatus $onStatus
+        }
+        catch {
+            $message = "Error injecting drivers: $($_.Exception.Message)"
             SetStatusText -message $message -color $Script:ErrorColor -textBlock ([ref]$AddDriversStatusText)
             Write-Error $message
-            return 0
-        }
-
-        if (-not (Get-Command 'dism' -ErrorAction SilentlyContinue)) {
-            $message = "DISM is not available. Please ensure it is installed."
-            SetStatusText -message $message -color $Script:ErrorColor -textBlock ([ref]$AddDriversStatusText)
-            Write-Error $message
-            return 0
-        }
-
-        if (-not $DriversDir -or -not (Test-Path -Path $DriversDir)) {
-            $message = "Drivers folder not found: $DriversDir"
-            SetStatusText -message $message -color $Script:ErrorColor -textBlock ([ref]$AddDriversStatusText)
-            Write-Error $message
-            return 0
-        }
-
-        # Locate the Windows installation image (prefer an existing WIM, otherwise use the ESD)
-        $sourcesDir = Join-Path -Path $Script:WorkingDirectory -ChildPath 'sources'
-        $wimPath = Join-Path -Path $sourcesDir -ChildPath 'install.wim'
-        $esdPath = Join-Path -Path $sourcesDir -ChildPath 'install.esd'
-
-        $imageFile = $null
-        if (Test-Path -Path $wimPath) {
-            $imageFile = $wimPath
-        }
-        elseif (Test-Path -Path $esdPath) {
-            $imageFile = $esdPath
-        }
-        else {
-            $message = "No install.wim or install.esd was found in $sourcesDir. Please extract a Windows ISO first."
-            SetStatusText -message $message -color $Script:ErrorColor -textBlock ([ref]$AddDriversStatusText)
-            Write-Error $message
-            return 0
-        }
-
-        $mountDir = Join-Path -Path (Split-Path -Parent $Script:WorkingDirectory) -ChildPath ('WIMMount_' + [guid]::NewGuid().ToString('N'))
-
-        # Convert ESD to WIM if needed
-        if ($imageFile -imatch '\.esd$') {
-            SetStatusText -message "Converting install.esd to install.wim..." -color $Script:NeutralColor -textBlock ([ref]$AddDriversStatusText)
             RefreshGUI
-            $imageFile = ConvertEsdToWim -ImageFile $imageFile
-            if (-not $imageFile) {
-                SetStatusText -message "Error: Failed to convert ESD to WIM." -color $Script:ErrorColor -textBlock ([ref]$AddDriversStatusText)
-                Write-Error "Error: Failed to convert ESD to WIM."
-                return 0
-            }
-        }
-
-        # Determine which image indexes to inject into
-        $indexes = @(Get-WimImageIndexes -ImageFile $imageFile)
-        if ($indexes.Count -eq 0) {
-            $message = "Unable to determine the image indexes in $imageFile."
-            SetStatusText -message $message -color $Script:ErrorColor -textBlock ([ref]$AddDriversStatusText)
-            Write-Error $message
             return 0
         }
-
-        # Mount, inject, and commit each image index
-        $completedIndexes = 0
-        foreach ($index in $indexes) {
-            $position = $completedIndexes + 1
-            SetStatusText -message "Injecting drivers into image index $index ($position of $($indexes.Count))..." -color $Script:NeutralColor -textBlock ([ref]$AddDriversStatusText)
-            RefreshGUI
-
-            $mounted = $false
-            try {
-                if (-not (MountWimImage -WimFile $imageFile -MountDir $mountDir -Index $index)) {
-                    throw "Failed to mount image index $index."
-                }
-                $mounted = $true
-
-                if (-not (AddDriversToDriverStore -DriverPath $DriversDir -MountDir $mountDir)) {
-                    throw "Failed to add drivers to image index $index."
-                }
-
-                if (-not (CommitAndUnmountWim -MountDir $mountDir)) {
-                    throw "Failed to commit and unmount image index $index."
-                }
-                $mounted = $false
-                $completedIndexes++
-            }
-            catch {
-                if ($mounted -and -not (Dismount-WimImage -MountDir $mountDir -Discard)) {
-                    Write-Host "Warning: could not discard the mounted WIM image at $mountDir. Clean it up manually with: dism /Unmount-Wim /MountDir:`"$mountDir`" /Discard"
-                }
-                $message = "Error injecting drivers into image index ${index}: $($_.Exception.Message)"
-                SetStatusText -message $message -color $Script:ErrorColor -textBlock ([ref]$AddDriversStatusText)
-                Write-Error $message
-                Write-Host "The drivers are still available in $DriversDir."
-                return 0
-            }
-        }
-
-        # Clean up the mount directory
-        if (Test-Path -Path $mountDir) {
-            try {
-                Remove-Item -Path $mountDir -Recurse -Force -ErrorAction Stop
-                Write-Host "Mount directory cleaned up successfully."
-            }
-            catch {
-                Write-Host "Warning: could not clean up the mount directory ${mountDir}: $($_.Exception.Message)"
-            }
-        }
-
-        return $completedIndexes
     }
 
     function AddDriversToImage {
+        if (-not $Script:WorkingDirectory -or -not (Test-Path -LiteralPath $Script:WorkingDirectory)) {
+            $message = "Error: Working directory is not set or does not exist. Please select and extract a Windows ISO first."
+            SetStatusText -message $message -color $Script:ErrorColor -textBlock ([ref]$AddDriversStatusText)
+            Write-Error $message
+            return $false
+        }
+
         # Step 1: Export drivers from the current Windows installation
         if (-not (ExportDrivers)) {
             SetStatusText -message "Error: Failed to export drivers from the current Windows installation." -color $Script:ErrorColor -textBlock ([ref]$AddDriversStatusText)
@@ -1073,7 +704,7 @@ if ($readerOperationSuccessful) {
             return $false
         }
 
-        $driversDir = Join-Path -Path $Script:WorkingDirectory -ChildPath 'Sources\$OEM$\$1\Drivers'
+        $driversDir = Get-WimUtilDriversDirectory -WorkingDirectory $Script:WorkingDirectory
         $exportedDriverCount = @(Get-ChildItem -Path $driversDir -Recurse -Filter '*.inf' -File -ErrorAction SilentlyContinue).Count
         if ($exportedDriverCount -eq 0) {
             $message = "No driver packages were exported from the current Windows installation. Nothing was injected into the image."
@@ -1098,16 +729,8 @@ if ($readerOperationSuccessful) {
     }
 
     function AddDriversFromFolder {
-        # Validate the working directory
-        if (-not $Script:WorkingDirectory -or -not (Test-Path -Path $Script:WorkingDirectory)) {
+        if (-not $Script:WorkingDirectory -or -not (Test-Path -LiteralPath $Script:WorkingDirectory)) {
             $message = "Error: Working directory is not set or does not exist. Please select and extract a Windows ISO first."
-            SetStatusText -message $message -color $Script:ErrorColor -textBlock ([ref]$AddDriversStatusText)
-            Write-Error $message
-            return $false
-        }
-
-        if (-not (Get-Command 'dism' -ErrorAction SilentlyContinue)) {
-            $message = "DISM is not available. Please ensure it is installed."
             SetStatusText -message $message -color $Script:ErrorColor -textBlock ([ref]$AddDriversStatusText)
             Write-Error $message
             return $false
@@ -1120,27 +743,20 @@ if ($readerOperationSuccessful) {
             return $false
         }
 
-        $folderDriverCount = @(Get-ChildItem -Path $selectedFolder -Recurse -Filter '*.inf' -File -ErrorAction SilentlyContinue).Count
+        $folderDriverCount = @(Get-ChildItem -LiteralPath $selectedFolder -Recurse -Filter '*.inf' -File -ErrorAction SilentlyContinue).Count
         if ($folderDriverCount -eq 0) {
             $message = "No .inf driver files were found in the selected folder: $selectedFolder"
             SetStatusText -message $message -color $Script:ErrorColor -textBlock ([ref]$AddDriversStatusText)
             Write-Error $message
             return $false
         }
-        Write-Host "Found $folderDriverCount driver package(s) in $selectedFolder."
 
         # Stage the driver folder at the media root, where Windows Setup looks for storage/network drivers
-        $winpeDriverDir = Join-Path -Path $Script:WorkingDirectory -ChildPath '$WinpeDriver$'
+        $winpeDriverDir = Get-WimUtilWinPeDriverDirectory -WorkingDirectory $Script:WorkingDirectory
         try {
             SetStatusText -message "Copying drivers to `$WinpeDriver`$..." -color $Script:NeutralColor -textBlock ([ref]$AddDriversStatusText)
             RefreshGUI
-            if (Test-Path -Path $winpeDriverDir) {
-                Remove-Item -Path $winpeDriverDir -Recurse -Force -ErrorAction Stop
-            }
-            New-Item -ItemType Directory -Path $winpeDriverDir -Force | Out-Null
-            foreach ($item in @(Get-ChildItem -Path $selectedFolder -Force -ErrorAction Stop)) {
-                Copy-Item -Path $item.FullName -Destination $winpeDriverDir -Recurse -Force -ErrorAction Stop
-            }
+            $copiedCount = Copy-WimUtilDriverFolder -SourceFolder $selectedFolder -Destination $winpeDriverDir
         }
         catch {
             $message = "Error copying drivers to `$WinpeDriver`$: $($_.Exception.Message)"
@@ -1148,7 +764,7 @@ if ($readerOperationSuccessful) {
             Write-Error $message
             return $false
         }
-        Write-Host "Copied $folderDriverCount driver package(s) to $winpeDriverDir."
+        Write-Host "Copied $copiedCount driver package(s) to $winpeDriverDir."
 
         # Inject the staged drivers into every image index
         $completedIndexes = Add-DriversToInstallImage -DriversDir $winpeDriverDir
@@ -1163,25 +779,6 @@ if ($readerOperationSuccessful) {
         Write-Host "Folder driver injection completed successfully! Injected into $completedIndexes image edition(s)."
         return $true
     }
-    
-    
-    # Function to get the SHA-256 hash of a file
-    function Get-FileHashValue {
-        param (
-            [string]$filePath
-        )
-
-        if (Test-Path -Path $filePath) {
-            $hashObject = Get-FileHash -Path $filePath -Algorithm SHA256
-            return $hashObject.Hash
-        }
-        else {
-            Write-Host "File not found at path: $filePath"
-            return $null
-        }
-    }
-
-    # Check if oscdimg exists on the system without checking hash or date
     function CheckOscdimg {
         $oscdimgPath = "C:\Program Files (x86)\Windows Kits\10\Assessment and Deployment Kit\Deployment Tools\amd64\Oscdimg\oscdimg.exe"
 
@@ -1229,7 +826,7 @@ if ($readerOperationSuccessful) {
             Write-Host "oscdimg downloaded successfully from: $oscdimgURL"
 
             # Verify the file's hash before placing it in the ADK directory
-            $actualHash = Get-FileHashValue -filePath $tempOscdimg
+            $actualHash = Get-WimUtilFileSha256 -Path $tempOscdimg
             if ($actualHash -ne $expectedHash) {
                 SetStatusText -message "Hash mismatch! oscdimg may not be from Microsoft." -color $Script:ErrorColor -textBlock ([ref]$CreateISOStatusText)
                 Write-Host "Expected Hash: $expectedHash"
@@ -1360,7 +957,7 @@ if ($readerOperationSuccessful) {
         }
     
         # Construct the arguments with dual boot support
-        $arguments = "-m -o -u2 -udfver102 -bootdata:2#p0,e,b`"$etfsbootPath`"#pEF,e,b`"$efisysPath`" `"$sourceDir`" `"$Script:ISOPath`""
+        $arguments = Get-WimUtilOscdimgArguments -SourceDir $sourceDir -IsoPath $Script:ISOPath
     
         try {
             # Use Start-Process to run oscdimg with the correct arguments for dual boot support
