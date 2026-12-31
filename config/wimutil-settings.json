@@ -1,6 +1,6 @@
 {
     "xamlUrl": "https://raw.githubusercontent.com/ssneoh/WIMUtil/main/xaml/WIMUtilGUI.xaml",
-    "xamlHash": "B5F30F7A4C7FEF6B0FC64F26E55B9C877C3CF69480C42BB893CC23743F88E62A",
+    "xamlHash": "1A13D9C5ADE539DEB4BAB9D6A687D26BAC3B805756C300C13EF7B93BE011335C",
     "oscdimgURL": "https://raw.githubusercontent.com/ssneoh/WIMUtil/main/assets/executables/oscdimg.exe",
     "expectedHash": "CACD23ABCD1E1B791F6280D7D86270FF8D4144728FF611033BAF5599D883731B",
     "coreModuleUrl": "https://raw.githubusercontent.com/ssneoh/WIMUtil/main/src/WIMUtil.Core.psm1",
