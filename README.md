@@ -45,6 +45,8 @@ This command downloads and executes the **WIMUtil** script directly from this re
 
 ## Portable / Offline Usage 📦
 
+> **Downloads:** prebuilt [`WIMUtil-Portable.zip`](https://github.com/ssneoh/WIMUtil/releases) and `WIMUtil.exe` are attached to **GitHub Releases**, and every CI run also uploads them as the `WIMUtil-Portable` workflow artifact under **Actions**.
+
 WIMUtil can be packaged as a self-contained, offline-capable folder/zip that uses bundled configuration, XAML GUI, core module, and `oscdimg.exe`:
 
 ```powershell
