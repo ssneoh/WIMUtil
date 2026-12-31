@@ -29,6 +29,10 @@ jobs:
           ./build/New-PortablePackage.ps1
           ./tests/Test-PortableOffline.ps1
 
+      - name: Build and self-test native portable executable
+        shell: powershell
+        run: ./build/New-NativePortable.ps1
+
       - name: Verify published raw URLs on main
         if: github.event_name == 'push' && github.ref == 'refs/heads/main'
         shell: powershell
