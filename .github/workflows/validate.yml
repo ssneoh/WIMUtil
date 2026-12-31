@@ -33,6 +33,14 @@ jobs:
         shell: powershell
         run: ./build/New-NativePortable.ps1
 
+      - name: Upload portable build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: WIMUtil-Portable
+          path: |
+            dist/WIMUtil-Portable.zip
+            dist/WIMUtil.exe
+
       - name: Verify published raw URLs on main
         if: github.event_name == 'push' && github.ref == 'refs/heads/main'
         shell: powershell
