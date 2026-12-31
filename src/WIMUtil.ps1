@@ -1,12 +1,24 @@
+param(
+    [string]$Branch = "main",
+    [string]$ConfigUrl
+)
+
 # Check if script is running as Administrator
 If (!([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]"Administrator")) {
+    if (-not $PSCommandPath) {
+        Write-Host "This script must be run as Administrator. Please open an elevated PowerShell session and run it again." -ForegroundColor Red
+        Exit 1
+    }
     Try {
-        Start-Process PowerShell.exe -ArgumentList ("-NoProfile -ExecutionPolicy Bypass -File `"{0}`"" -f $PSCommandPath) -Verb RunAs
+        $relaunchArgs = @("-NoProfile", "-ExecutionPolicy", "Bypass", "-File", "`"$PSCommandPath`"")
+        if ($Branch -ne "main") { $relaunchArgs += @("-Branch", "`"$Branch`"") }
+        if ($ConfigUrl) { $relaunchArgs += @("-ConfigUrl", "`"$ConfigUrl`"") }
+        Start-Process PowerShell.exe -ArgumentList $relaunchArgs -Verb RunAs
         Exit
     }
     Catch {
         Write-Host "Failed to run as Administrator. Please rerun with elevated privileges." -ForegroundColor Red
-        Exit
+        Exit 1
     }
 }
 
@@ -36,65 +48,87 @@ $script:currentScreenIndex = 1
 # Fix Internet Explorer Engine is Missing to Ensure GUI Launches
 Set-ItemProperty -Path "HKLM:\SOFTWARE\Microsoft\Internet Explorer\Main" -Name "DisableFirstRunCustomize" -Value 2 -Force
 
-# Explicitly define the configuration URL for the branch to use (commenting out the one not to use depending on branch)
-$configUrl = "https://raw.githubusercontent.com/memstechtips/WIMUtil/main/config/wimutil-settings.json"  # Main branch
-# $configUrl = "https://raw.githubusercontent.com/memstechtips/WIMUtil/dev/config/wimutil-settings.json"   # Dev branch
+# Repository and branch configuration (single source of truth)
+$RepoOwner = "ssneoh"
+$RepoName = "WIMUtil"
 
-Write-Host "Using Configuration URL: $configUrl" -ForegroundColor Cyan
-
-# Determine branch from the configuration URL
-$currentBranch = "unknown"  # Fallback value
-if ($configUrl -match "https://raw.githubusercontent.com/memstechtips/WIMUtil/([^/]+)/config/wimutil-settings.json") {
-    $currentBranch = $matches[1]
-    Write-Host "Branch detected from Configuration URL: $currentBranch" -ForegroundColor Green
-}
-else {
-    Write-Host "Unable to detect branch from Configuration URL. Using fallback." -ForegroundColor Yellow
+# Build the configuration URL for the selected branch unless explicitly overridden
+if (-not $ConfigUrl) {
+    $ConfigUrl = "https://raw.githubusercontent.com/$RepoOwner/$RepoName/$Branch/config/wimutil-settings.json"
 }
 
-Write-Host "Using branch: $currentBranch" -ForegroundColor Cyan
+Write-Host "Using Configuration URL: $ConfigUrl" -ForegroundColor Cyan
+Write-Host "Using branch: $Branch" -ForegroundColor Cyan
 
-# Load the configuration from the specified URL
+# Load the configuration from a URL or a local file
 try {
-    $config = (Invoke-WebRequest -Uri $configUrl -ErrorAction Stop).Content | ConvertFrom-Json
-    Write-Host "Configuration loaded successfully from $configUrl" -ForegroundColor Green
+    if ($ConfigUrl -match '^https?://') {
+        $configContent = (Invoke-WebRequest -Uri $ConfigUrl -UseBasicParsing -ErrorAction Stop).Content
+    }
+    elseif (Test-Path -Path $ConfigUrl) {
+        $configContent = Get-Content -Path $ConfigUrl -Raw -ErrorAction Stop
+    }
+    else {
+        throw "Configuration location not found: $ConfigUrl"
+    }
+    $config = $configContent | ConvertFrom-Json
+    Write-Host "Configuration loaded successfully from $ConfigUrl" -ForegroundColor Green
 }
 catch {
-    Write-Host "Failed to load configuration from URL: $configUrl" -ForegroundColor Red
+    Write-Host "Failed to load configuration from $($ConfigUrl): $($_.Exception.Message)" -ForegroundColor Red
     exit 1
 }
-
-# Fetch settings for the current branch
-$branchConfig = $config.$currentBranch
-if (-not $branchConfig) {
-    Write-Host "Branch $currentBranch not found in configuration file. Exiting script." -ForegroundColor Red
-    exit 1
-}
-
-Write-Host "Branch settings successfully loaded for: $currentBranch" -ForegroundColor Cyan
 
 # Extract configuration settings
-$xamlUrl = $branchConfig.xamlUrl
-$oscdimgURL = $branchConfig.oscdimgURL
-$expectedHash = $branchConfig.expectedHash
+$xamlUrl = $config.xamlUrl
+$xamlHash = $config.xamlHash
+$oscdimgURL = $config.oscdimgURL
+$expectedHash = $config.expectedHash
 
 # Validate that required keys are present in the configuration
-if (-not ($xamlUrl -and $oscdimgURL -and $expectedHash)) {
-    Write-Host "Configuration file is missing required settings. Exiting script." -ForegroundColor Red
+$missingSettings = @()
+foreach ($settingName in @('xamlUrl', 'xamlHash', 'oscdimgURL', 'expectedHash')) {
+    if (-not $config.$settingName) {
+        $missingSettings += $settingName
+    }
+}
+if ($missingSettings.Count -gt 0) {
+    Write-Host "Configuration file is missing required settings: $($missingSettings -join ', '). Exiting script." -ForegroundColor Red
     exit 1
 }
 
 # Load XAML GUI
 try {
-    if (-not $xamlUrl) {
-        throw "XAML URL is not set in the configuration."
+    if ($xamlUrl -notmatch '^https?://') {
+        throw "XAML URL is not a valid HTTP(S) URL: $xamlUrl"
     }
-    # Download XAML content as a string
-    $xamlContent = (Invoke-WebRequest -Uri $xamlUrl -ErrorAction Stop).Content
+    # Download XAML content as raw bytes so the hash is computed over the exact bytes served
+    $webClient = New-Object System.Net.WebClient
+    $xamlBytes = $webClient.DownloadData($xamlUrl)
+}
+catch {
+    Write-Host "Error downloading XAML from URL: $($_.Exception.Message)" -ForegroundColor Red
+    exit 1
+}
 
+# Verify the SHA-256 hash of the downloaded XAML before loading it
+$sha256 = [System.Security.Cryptography.SHA256]::Create()
+try {
+    $actualXamlHash = ([BitConverter]::ToString($sha256.ComputeHash($xamlBytes)) -replace '-', '')
+}
+finally {
+    $sha256.Dispose()
+}
+
+if ($actualXamlHash -ne $xamlHash) {
+    Write-Host "XAML hash mismatch! Downloaded XAML may not be from $RepoOwner/$RepoName." -ForegroundColor Red
+    Write-Host "Expected Hash: $xamlHash"
+    Write-Host "Actual Hash: $actualXamlHash"
+    exit 1
+}
+
+try {
     # Load the XAML using XamlReader.Load with a MemoryStream
-    $encoding = [System.Text.Encoding]::UTF8
-    $xamlBytes = $encoding.GetBytes($xamlContent)
     $xamlStream = [System.IO.MemoryStream]::new($xamlBytes)
 
     # Parse the XAML content
@@ -979,23 +1013,33 @@ if ($readerOperationSuccessful) {
             RefreshGUI
         }
 
-        # Download oscdimg to the ADK path
+        # Download oscdimg to a temporary file, verify its hash, then move it into the ADK path
+        $tempOscdimg = $null
         try {
+            if ($oscdimgURL -notmatch '^https?://') {
+                throw "oscdimg URL is not a valid HTTP(S) URL: $oscdimgURL"
+            }
+
             SetStatusText -message "Downloading oscdimg from: $oscdimgURL" -color $Script:SuccessColor -textBlock ([ref]$CreateISOStatusText)
             RefreshGUI
 
-        (New-Object System.Net.WebClient).DownloadFile($oscdimgURL, $oscdimgFullPath)
+            $tempOscdimg = Join-Path -Path ([System.IO.Path]::GetTempPath()) -ChildPath ("oscdimg-{0}.exe" -f [guid]::NewGuid().ToString("N"))
+            (New-Object System.Net.WebClient).DownloadFile($oscdimgURL, $tempOscdimg)
             Write-Host "oscdimg downloaded successfully from: $oscdimgURL"
 
-            # Verify the file's hash
-            $actualHash = Get-FileHashValue -filePath $oscdimgFullPath
+            # Verify the file's hash before placing it in the ADK directory
+            $actualHash = Get-FileHashValue -filePath $tempOscdimg
             if ($actualHash -ne $expectedHash) {
                 SetStatusText -message "Hash mismatch! oscdimg may not be from Microsoft." -color $Script:ErrorColor -textBlock ([ref]$CreateISOStatusText)
                 Write-Host "Expected Hash: $expectedHash"
                 Write-Host "Actual Hash: $actualHash"
-                Remove-Item -Path $oscdimgFullPath -Force
+                Remove-Item -Path $tempOscdimg -Force -ErrorAction SilentlyContinue
+                $tempOscdimg = $null
                 return
             }
+
+            Move-Item -Path $tempOscdimg -Destination $oscdimgFullPath -Force
+            $tempOscdimg = $null
 
             # File is valid, enable the Create ISO button
             SetStatusText -message "oscdimg verified. Select a save location to Continue." -color $Script:SuccessColor -textBlock ([ref]$CreateISOStatusText)
@@ -1003,6 +1047,9 @@ if ($readerOperationSuccessful) {
             $CreateISOButton.IsEnabled = $true
         }
         catch {
+            if ($tempOscdimg -and (Test-Path -Path $tempOscdimg)) {
+                Remove-Item -Path $tempOscdimg -Force -ErrorAction SilentlyContinue
+            }
             SetStatusText -message "Failed to download oscdimg: $($_.Exception.Message)" -color $Script:ErrorColor -textBlock ([ref]$CreateISOStatusText)
         }
 

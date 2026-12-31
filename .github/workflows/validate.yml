@@ -1,0 +1,22 @@
+name: Validate repository
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  validate:
+    runs-on: windows-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Run repository validation
+        shell: powershell
+        run: ./tests/Validate-Repo.ps1
+
+      - name: Verify published raw URLs on main
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        shell: powershell
+        run: ./tests/Validate-Repo.ps1 -CheckUrls

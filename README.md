@@ -91,9 +91,10 @@ Once your bootable ISO is created, it can be used to install Windows on a Virtua
 
 ## Development Notes 🛠️
 
-- The script and `config/wimutil-settings.json` currently still reference the upstream `memstechtips/WIMUtil` repository for the runtime configuration, XAML GUI, and `oscdimg.exe` downloads. Update both to point to this fork if you want it to serve its own files.
+- The script fetches its configuration, XAML GUI, and `oscdimg.exe` from `ssneoh/WIMUtil` on the branch being run (`main` by default). To test another branch or a local configuration file, run the script with `-Branch <name>` or `-ConfigUrl <path-or-url>`.
+- `config/wimutil-settings.json` contains the URLs for the XAML GUI and `oscdimg.exe`, the expected SHA-256 hash of each file (`xamlHash`, `expectedHash`), and is verified before use. Whenever `xaml/WIMUtilGUI.xaml` or `assets/executables/oscdimg.exe` changes, update the matching hash in the same commit.
+- Run `tests/Validate-Repo.ps1` locally before committing to check script syntax, configuration keys, file hashes, and that no upstream WIMUtil URLs remain.
 - Driver injection directly into `install.wim` / `install.esd` (`ConvertEsdToWim`, `MountWimImage`, `AddDriversToDriverStore`, `CommitAndUnmountWim`, `AddDriversToImage`) exists in the script but is not wired to the GUI yet. The active driver path is exporting drivers to `Sources\$OEM$\$1\Drivers`.
-- `config/wimutil-settings.json` includes a `dev` branch entry, but this repository currently only has a `main` branch.
 
 ## Original Project & Community
 
