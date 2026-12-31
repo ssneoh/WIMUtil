@@ -23,6 +23,12 @@ jobs:
           $result = Invoke-Pester -Path ./tests/WIMUtil.Core.Tests.ps1 -PassThru -Output Normal
           if ($result.FailedCount -gt 0) { exit 1 }
 
+      - name: Build and smoke-test portable package
+        shell: powershell
+        run: |
+          ./build/New-PortablePackage.ps1
+          ./tests/Test-PortableOffline.ps1
+
       - name: Verify published raw URLs on main
         if: github.event_name == 'push' && github.ref == 'refs/heads/main'
         shell: powershell

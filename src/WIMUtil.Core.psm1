@@ -364,7 +364,8 @@ function Invoke-WimUtilInstallImageInjection {
     }
 
     $indexes = @(Get-WimUtilWimImageIndexes -ImageFile $imageFile)
-    $mountDir = Join-Path -Path (Split-Path -Parent $WorkingDirectory) -ChildPath ('WIMMount_' + [guid]::NewGuid().ToString('N'))
+    # Always mount on the local system temp drive (NTFS); the working directory may be on an exFAT USB drive.
+    $mountDir = Join-Path -Path ([System.IO.Path]::GetTempPath()) -ChildPath ('WIMUtil\Mount_' + [guid]::NewGuid().ToString('N'))
     $completedIndexes = 0
 
     foreach ($index in $indexes) {
@@ -405,6 +406,44 @@ function Invoke-WimUtilInstallImageInjection {
     return $completedIndexes
 }
 
+function Get-WimUtilOscdimgCachePath {
+    $baseDirectory = if ($env:LOCALAPPDATA) { $env:LOCALAPPDATA } else { [System.IO.Path]::GetTempPath() }
+    return Join-Path -Path (Join-Path -Path $baseDirectory -ChildPath 'WIMUtil') -ChildPath 'oscdimg.exe'
+}
+
+function Get-WimUtilOscdimgPath {
+    param (
+        [string]$AppRoot,
+        [string]$CachePath,
+        [string]$AdkPath,
+        [string]$ExpectedHash
+    )
+
+    # Prefer the bundled copy (portable) only when its hash matches the configured hash
+    if ($AppRoot) {
+        $bundledPath = Join-Path -Path $AppRoot -ChildPath 'assets\executables\oscdimg.exe'
+        if (Test-Path -LiteralPath $bundledPath) {
+            if (-not $ExpectedHash -or (Get-WimUtilFileSha256 -Path $bundledPath) -eq $ExpectedHash) {
+                return $bundledPath
+            }
+        }
+    }
+
+    # Next prefer a previously downloaded copy in the per-user cache (hash verified)
+    if ($CachePath -and (Test-Path -LiteralPath $CachePath)) {
+        if (-not $ExpectedHash -or (Get-WimUtilFileSha256 -Path $CachePath) -eq $ExpectedHash) {
+            return $CachePath
+        }
+    }
+
+    # Finally fall back to an installed Windows ADK copy
+    if ($AdkPath -and (Test-Path -LiteralPath $AdkPath)) {
+        return $AdkPath
+    }
+
+    return $null
+}
+
 function Get-WimUtilOscdimgArguments {
     param (
         [Parameter(Mandatory = $true)]
@@ -438,5 +477,7 @@ Export-ModuleMember -Function @(
     'Unmount-WimUtilImage',
     'Copy-WimUtilDriverFolder',
     'Invoke-WimUtilInstallImageInjection',
+    'Get-WimUtilOscdimgCachePath',
+    'Get-WimUtilOscdimgPath',
     'Get-WimUtilOscdimgArguments'
 )

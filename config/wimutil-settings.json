@@ -4,5 +4,5 @@
     "oscdimgURL": "https://raw.githubusercontent.com/ssneoh/WIMUtil/main/assets/executables/oscdimg.exe",
     "expectedHash": "CACD23ABCD1E1B791F6280D7D86270FF8D4144728FF611033BAF5599D883731B",
     "coreModuleUrl": "https://raw.githubusercontent.com/ssneoh/WIMUtil/main/src/WIMUtil.Core.psm1",
-    "coreModuleHash": "AA85AC12E21E2962BA754055046249CC6C664135F2DE7079105318A76D4D7142"
+    "coreModuleHash": "A417886B50AF0FF9BC6E9B6A19680290641EE0A60F9DF5E05207464E3572A7CA"
 }

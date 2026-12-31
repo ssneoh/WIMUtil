@@ -43,6 +43,22 @@ The **Windows Installation Media Utility** (*not .WIM - Windows Imaging Format U
 
 This command downloads and executes the **WIMUtil** script directly from this repository.
 
+## Portable / Offline Usage 📦
+
+WIMUtil can be packaged as a self-contained, offline-capable folder/zip that uses bundled configuration, XAML GUI, core module, and `oscdimg.exe`:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\build\New-PortablePackage.ps1
+```
+
+This creates `dist\WIMUtil-Portable.zip`. Extract it anywhere (including a USB drive) and run **`WIMUtil.cmd`**.
+
+- No internet connection is required for the wizard, ISO extraction, driver injection, or ISO creation; all runtime assets are loaded locally and verified by SHA-256.
+- `oscdimg.exe` is used from the bundled package (falling back to `%LOCALAPPDATA%\WIMUtil\oscdimg.exe` or a Windows ADK installation).
+- Portable mode does not write to the registry, and the DISM mount directory is created on the local system temp drive (NTFS), so the working directory can live on an exFAT USB drive. The system drive needs enough free space for the image mount.
+- The latest UnattendedWinstall answer file still requires internet access; offline, use **Select an Answer File** to add a local `.xml` file.
+- If Windows blocks the extracted files, run `Unblock-File .\WIMUtil.cmd` (or unblock the ZIP before extracting).
+
 ## Application Overview 🧩
 
 Once launched, **WIMUtil** guides you through a four-part wizard:
@@ -89,15 +105,20 @@ Once your bootable ISO is created, it can be used to install Windows on a Virtua
 | `xaml/WIMUtilGUI.xaml` | GUI layout, downloaded at runtime |
 | `config/wimutil-settings.json` | URLs and expected SHA-256 hashes for the XAML GUI, `WIMUtil.Core.psm1`, and `oscdimg.exe` |
 | `assets/executables/oscdimg.exe` | Bundled copy of Microsoft's `oscdimg.exe` |
+| `build/New-PortablePackage.ps1` | Builds `dist\WIMUtil-Portable.zip` from the validated repository files |
+| `packaging/WIMUtil.cmd` | Launcher included at the root of the portable package |
 | `tests/Validate-Repo.ps1` | Offline repository validation (syntax, config keys, hashes, URL ownership) and optional live URL checks |
 | `tests/WIMUtil.Core.Tests.ps1` | Pester tests for `WIMUtil.Core.psm1` |
+| `tests/Test-PortableOffline.ps1` | Builds/unpacks the portable package and smoke-tests bootstrap with network URLs deliberately unreachable |
 
 ## Development Notes 🛠️
 
 - The script fetches its configuration, XAML GUI, core module, and `oscdimg.exe` from `ssneoh/WIMUtil` on the branch being run (`main` by default). To test another branch or a local configuration file, run the script with `-Branch <name>` or `-ConfigUrl <path-or-url>`.
-- When the script is run from a checkout (`src\WIMUtil.ps1`), the local `src\WIMUtil.Core.psm1` is loaded; when run remotely via `irm ... | iex`, the core module is downloaded. In both cases the module's SHA-256 is verified against `coreModuleHash` before it is imported.
+- Portable/local mode is selected automatically when `-ConfigUrl` points to a local `wimutil-settings.json` (this is what `WIMUtil.cmd` passes). In that mode the script loads `src\WIMUtil.Core.psm1` and `xaml\WIMUtilGUI.xaml` from the app folder, verifies their hashes, skips the IE registry tweak, and resolves `oscdimg.exe` from the bundled `assets\executables\oscdimg.exe` first. Pass `-Online` to allow downloading a missing local resource from the configured URL.
+- `oscdimg.exe` resolution order: hash-verified bundled copy → hash-verified per-user cache (`%LOCALAPPDATA%\WIMUtil\oscdimg.exe`) → installed Windows ADK path. The Download button now writes only to the per-user cache instead of Program Files.
+- When the script is run from a checkout (`src\WIMUtil.ps1`) or the portable package with a local config, the local `src\WIMUtil.Core.psm1` is loaded; when run remotely via `irm ... | iex`, the core module is downloaded. In every case the module's SHA-256 is verified against `coreModuleHash` before it is imported.
 - `config/wimutil-settings.json` contains the URLs and expected SHA-256 hashes for the XAML GUI, the core module, and `oscdimg.exe` (`xamlHash`, `coreModuleHash`, `expectedHash`). Whenever `xaml/WIMUtilGUI.xaml`, `src/WIMUtil.Core.psm1`, or `assets/executables/oscdimg.exe` changes, update the matching hash in the same commit.
-- Run `tests/Validate-Repo.ps1` locally before committing to check script syntax, configuration keys, file hashes, and that no upstream WIMUtil URLs remain. Run `tests/WIMUtil.Core.Tests.ps1` with Pester (PowerShell 7 recommended) to test the core module.
+- Run `tests/Validate-Repo.ps1` locally before committing to check script syntax, configuration keys, file hashes, and that no upstream WIMUtil URLs remain. Run `tests/WIMUtil.Core.Tests.ps1` with Pester (PowerShell 7 recommended) to test the core module. Build the portable zip with `build/New-PortablePackage.ps1` and run `tests/Test-PortableOffline.ps1` to verify the offline bootstrap path.
 - Driver actions run `dism.exe` and require Administrator rights. Offline injection targets `sources\install.wim` (converting `install.esd` first) for every image index. Drivers added from a folder are also staged at the media root in `$WinpeDriver$` so Windows Setup can detect storage and network hardware before installation; `sources\boot.wim` itself is not modified.
 
 ## Original Project & Community

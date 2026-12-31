@@ -1,6 +1,7 @@
 param(
     [string]$Branch = "main",
-    [string]$ConfigUrl
+    [string]$ConfigUrl,
+    [switch]$Online
 )
 
 # Check if script is running as Administrator
@@ -13,6 +14,7 @@ If (!([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]:
         $relaunchArgs = @("-NoProfile", "-ExecutionPolicy", "Bypass", "-File", "`"$PSCommandPath`"")
         if ($Branch -ne "main") { $relaunchArgs += @("-Branch", "`"$Branch`"") }
         if ($ConfigUrl) { $relaunchArgs += @("-ConfigUrl", "`"$ConfigUrl`"") }
+        if ($Online) { $relaunchArgs += "-Online" }
         Start-Process PowerShell.exe -ArgumentList $relaunchArgs -Verb RunAs
         Exit
     }
@@ -31,6 +33,7 @@ Add-Type -AssemblyName System.Windows.Forms
 $Script:NeutralColor = "White"
 $Script:SuccessColor = "Green"
 $Script:ErrorColor = "Red"
+$Script:AdkOscdimgPath = "C:\Program Files (x86)\Windows Kits\10\Assessment and Deployment Kit\Deployment Tools\amd64\Oscdimg\oscdimg.exe"
 
 # Define the helper functions
 function SetStatusText {
@@ -59,9 +62,6 @@ function Get-BytesSha256Hex {
 
 $script:currentScreenIndex = 1
 
-# Fix Internet Explorer Engine is Missing to Ensure GUI Launches
-Set-ItemProperty -Path "HKLM:\SOFTWARE\Microsoft\Internet Explorer\Main" -Name "DisableFirstRunCustomize" -Value 2 -Force
-
 # Repository and branch configuration (single source of truth)
 $RepoOwner = "ssneoh"
 $RepoName = "WIMUtil"
@@ -71,8 +71,26 @@ if (-not $ConfigUrl) {
     $ConfigUrl = "https://raw.githubusercontent.com/$RepoOwner/$RepoName/$Branch/config/wimutil-settings.json"
 }
 
+$IsLocalConfig = ($ConfigUrl -notmatch '^https?://')
+$AppRoot = $null
+if ($PSScriptRoot) {
+    $AppRoot = Split-Path -Parent $PSScriptRoot
+}
+$Script:AppRoot = $AppRoot
+$Script:IsLocalConfig = $IsLocalConfig
+
 Write-Host "Using Configuration URL: $ConfigUrl" -ForegroundColor Cyan
-Write-Host "Using branch: $Branch" -ForegroundColor Cyan
+if ($IsLocalConfig) {
+    Write-Host "Portable/local mode: using bundled resources" -ForegroundColor Cyan
+}
+else {
+    Write-Host "Using branch: $Branch" -ForegroundColor Cyan
+}
+
+# Fix Internet Explorer Engine is Missing to Ensure GUI Launches (online mode only; portable mode avoids registry writes)
+if (-not $IsLocalConfig) {
+    Set-ItemProperty -Path "HKLM:\SOFTWARE\Microsoft\Internet Explorer\Main" -Name "DisableFirstRunCustomize" -Value 2 -Force
+}
 
 # Load the configuration from a URL or a local file
 try {
@@ -124,6 +142,9 @@ try {
         $moduleBytes = [System.IO.File]::ReadAllBytes((Resolve-Path -LiteralPath $localModulePath).Path)
         $moduleSource = $localModulePath
     }
+    elseif ($IsLocalConfig -and -not $Online) {
+        throw "Bundled core module not found: $localModulePath. Use -Online to download it instead."
+    }
     else {
         if ($coreModuleUrl -notmatch '^https?://') {
             throw "Core module URL is not a valid HTTP(S) URL: $coreModuleUrl"
@@ -153,25 +174,39 @@ catch {
     exit 1
 }
 
-# Load XAML GUI
+# Load XAML GUI (bundled local file in portable mode; downloaded URL otherwise)
 try {
-    if ($xamlUrl -notmatch '^https?://') {
-        throw "XAML URL is not a valid HTTP(S) URL: $xamlUrl"
+    $localXamlPath = $null
+    if ($IsLocalConfig -and $AppRoot) {
+        $localXamlPath = Join-Path -Path $AppRoot -ChildPath 'xaml\WIMUtilGUI.xaml'
     }
-    # Download XAML content as raw bytes so the hash is computed over the exact bytes served
-    $webClient = New-Object System.Net.WebClient
-    $xamlBytes = $webClient.DownloadData($xamlUrl)
+
+    if ($localXamlPath -and (Test-Path -LiteralPath $localXamlPath)) {
+        $xamlBytes = [System.IO.File]::ReadAllBytes((Resolve-Path -LiteralPath $localXamlPath).Path)
+        $xamlSource = $localXamlPath
+    }
+    elseif ($IsLocalConfig -and -not $Online) {
+        throw "Bundled XAML file not found: $localXamlPath. Use -Online to download it instead."
+    }
+    else {
+        if ($xamlUrl -notmatch '^https?://') {
+            throw "XAML URL is not a valid HTTP(S) URL: $xamlUrl"
+        }
+        # Download XAML content as raw bytes so the hash is computed over the exact bytes served
+        $webClient = New-Object System.Net.WebClient
+        $xamlBytes = $webClient.DownloadData($xamlUrl)
+        $xamlSource = $xamlUrl
+    }
 }
 catch {
-    Write-Host "Error downloading XAML from URL: $($_.Exception.Message)" -ForegroundColor Red
+    Write-Host "Error loading XAML: $($_.Exception.Message)" -ForegroundColor Red
     exit 1
 }
 
-# Verify the SHA-256 hash of the downloaded XAML before loading it
+# Verify the SHA-256 hash of the XAML before loading it
 $actualXamlHash = Get-BytesSha256Hex -Bytes $xamlBytes
 if ($actualXamlHash -ne $xamlHash) {
-    Write-Host "XAML hash mismatch! Downloaded XAML may not be from $RepoOwner/$RepoName." -ForegroundColor Red
-    Write-Host "Expected Hash: $xamlHash"
+    Write-Host "XAML hash mismatch! Expected: $xamlHash" -ForegroundColor Red
     Write-Host "Actual Hash: $actualXamlHash"
     exit 1
 }
@@ -579,6 +614,12 @@ if ($readerOperationSuccessful) {
 
     # Download UnattendedWinstall XML File function
     function DownloadUWXML {
+        if (-not $Script:WorkingDirectory -or -not (Test-Path -LiteralPath $Script:WorkingDirectory)) {
+            SetStatusText -message "Please select and extract a Windows ISO first." -color $Script:ErrorColor -textBlock ([ref]$AddXMLStatusText)
+            RefreshGUI
+            return
+        }
+
         SetStatusText -message "Downloading the latest UnattendedWinstall XML file..." -color $Script:SuccessColor -textBlock ([ref]$AddXMLStatusText)
         RefreshGUI
     
@@ -593,7 +634,7 @@ if ($readerOperationSuccessful) {
             $DownloadUWTextBox.Text = "Answer file added to: $destination"
         }
         catch {
-            SetStatusText -message "Failed to download the file: $_" -color $Script:ErrorColor -textBlock ([ref]$AddXMLStatusText)
+            SetStatusText -message "Failed to download the UnattendedWinstall answer file (an internet connection is required). Use 'Select an Answer File' to add a local XML offline. Error: $($_.Exception.Message)" -color $Script:ErrorColor -textBlock ([ref]$AddXMLStatusText)
         }
         RefreshGUI
     }
@@ -602,6 +643,12 @@ if ($readerOperationSuccessful) {
 
     # SelectXMLFile function
     function SelectXMLFile {
+        if (-not $Script:WorkingDirectory -or -not (Test-Path -LiteralPath $Script:WorkingDirectory)) {
+            SetStatusText -message "Please select and extract a Windows ISO first." -color $Script:ErrorColor -textBlock ([ref]$AddXMLStatusText)
+            RefreshGUI
+            return
+        }
+
         SetStatusText -message "Please select an XML file..." -color $Script:SuccessColor -textBlock ([ref]$AddXMLStatusText)
         RefreshGUI
     
@@ -779,10 +826,14 @@ if ($readerOperationSuccessful) {
         Write-Host "Folder driver injection completed successfully! Injected into $completedIndexes image edition(s)."
         return $true
     }
-    function CheckOscdimg {
-        $oscdimgPath = "C:\Program Files (x86)\Windows Kits\10\Assessment and Deployment Kit\Deployment Tools\amd64\Oscdimg\oscdimg.exe"
+    function Resolve-OscdimgPath {
+        return Get-WimUtilOscdimgPath -AppRoot $Script:AppRoot -CachePath (Get-WimUtilOscdimgCachePath) -AdkPath $Script:AdkOscdimgPath -ExpectedHash $expectedHash
+    }
 
-        if (Test-Path -Path $oscdimgPath) {
+    function CheckOscdimg {
+        $oscdimgPath = Resolve-OscdimgPath
+
+        if ($oscdimgPath) {
             SetStatusText -message "oscdimg detected. Select a save location to Continue." -color $Script:SuccessColor -textBlock ([ref]$CreateISOStatusText)
             $GetoscdimgButton.IsEnabled = $false
             $CreateISOButton.IsEnabled = $true
@@ -796,26 +847,23 @@ if ($readerOperationSuccessful) {
         RefreshGUI  # Refresh the UI
     }
 
-    # Function to download and validate oscdimg
+    # Function to download and validate oscdimg into the per-user cache (no Program Files writes)
     function DownloadOscdimg {
         SetStatusText -message "Preparing to download oscdimg..." -color $Script:SuccessColor -textBlock ([ref]$CreateISOStatusText)
         RefreshGUI
 
-        $adkOscdimgPath = "C:\Program Files (x86)\Windows Kits\10\Assessment and Deployment Kit\Deployment Tools\amd64\Oscdimg"
-        $oscdimgFullPath = Join-Path -Path $adkOscdimgPath -ChildPath "oscdimg.exe"
+        $oscdimgFullPath = Get-WimUtilOscdimgCachePath
+        $cacheDirectory = Split-Path -Parent $oscdimgFullPath
 
-        # Ensure the ADK directory exists
-        if (!(Test-Path -Path $adkOscdimgPath)) {
-            New-Item -ItemType Directory -Path $adkOscdimgPath -Force | Out-Null
-            SetStatusText -message "Created directory for oscdimg at: $adkOscdimgPath" -color $Script:SuccessColor -textBlock ([ref]$CreateISOStatusText)
-            RefreshGUI
-        }
-
-        # Download oscdimg to a temporary file, verify its hash, then move it into the ADK path
+        # Download oscdimg to a temporary file, verify its hash, then move it into the cache path
         $tempOscdimg = $null
         try {
             if ($oscdimgURL -notmatch '^https?://') {
                 throw "oscdimg URL is not a valid HTTP(S) URL: $oscdimgURL"
+            }
+
+            if (-not (Test-Path -LiteralPath $cacheDirectory)) {
+                New-Item -ItemType Directory -Path $cacheDirectory -Force | Out-Null
             }
 
             SetStatusText -message "Downloading oscdimg from: $oscdimgURL" -color $Script:SuccessColor -textBlock ([ref]$CreateISOStatusText)
@@ -825,7 +873,7 @@ if ($readerOperationSuccessful) {
             (New-Object System.Net.WebClient).DownloadFile($oscdimgURL, $tempOscdimg)
             Write-Host "oscdimg downloaded successfully from: $oscdimgURL"
 
-            # Verify the file's hash before placing it in the ADK directory
+            # Verify the file's hash before placing it in the cache
             $actualHash = Get-WimUtilFileSha256 -Path $tempOscdimg
             if ($actualHash -ne $expectedHash) {
                 SetStatusText -message "Hash mismatch! oscdimg may not be from Microsoft." -color $Script:ErrorColor -textBlock ([ref]$CreateISOStatusText)
@@ -848,7 +896,8 @@ if ($readerOperationSuccessful) {
             if ($tempOscdimg -and (Test-Path -Path $tempOscdimg)) {
                 Remove-Item -Path $tempOscdimg -Force -ErrorAction SilentlyContinue
             }
-            SetStatusText -message "Failed to download oscdimg: $($_.Exception.Message)" -color $Script:ErrorColor -textBlock ([ref]$CreateISOStatusText)
+            $offlineHint = if ($Script:IsLocalConfig) { " (an internet connection is required; the portable package has no valid bundled oscdimg.exe)" } else { "" }
+            SetStatusText -message "Failed to download oscdimg$($offlineHint): $($_.Exception.Message)" -color $Script:ErrorColor -textBlock ([ref]$CreateISOStatusText)
         }
 
         RefreshGUI
@@ -938,13 +987,13 @@ if ($readerOperationSuccessful) {
     
         # Define paths dynamically
         $sourceDir = "$Script:WorkingDirectory"
-        $oscdimgPath = "C:\Program Files (x86)\Windows Kits\10\Assessment and Deployment Kit\Deployment Tools\amd64\Oscdimg\oscdimg.exe"
+        $oscdimgPath = Resolve-OscdimgPath
         $etfsbootPath = "$sourceDir\boot\etfsboot.com"         # BIOS boot image
         $efisysPath = "$sourceDir\efi\microsoft\boot\efisys.bin"  # UEFI boot image
     
         # Validate paths
-        if (-not (Test-Path -Path $oscdimgPath)) {
-            SetStatusText -message "Oscdimg.exe not found at $oscdimgPath. Please ensure it is installed." -color $Script:ErrorColor -textBlock ([ref]$CreateISOStatusText)
+        if (-not $oscdimgPath -or -not (Test-Path -LiteralPath $oscdimgPath)) {
+            SetStatusText -message "Oscdimg.exe not found. Please download it or use the portable package that includes it." -color $Script:ErrorColor -textBlock ([ref]$CreateISOStatusText)
             return
         }
         if (-not (Test-Path -Path $etfsbootPath)) {
@@ -961,7 +1010,10 @@ if ($readerOperationSuccessful) {
     
         try {
             # Use Start-Process to run oscdimg with the correct arguments for dual boot support
-            Start-Process -FilePath $oscdimgPath -ArgumentList $arguments -NoNewWindow -Wait
+            $process = Start-Process -FilePath $oscdimgPath -ArgumentList $arguments -NoNewWindow -Wait -PassThru
+            if ($process.ExitCode -ne 0) {
+                throw "oscdimg.exe exited with code $($process.ExitCode)."
+            }
             SetStatusText -message "Done! ISO file successfully saved at $Script:ISOPath." -color $Script:SuccessColor -textBlock ([ref]$CreateISOStatusText)
             RefreshGUI
         }

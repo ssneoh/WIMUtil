@@ -298,6 +298,7 @@ Describe 'Invoke-WimUtilInstallImageInjection' {
 
         $count | Should -Be 2
         Should -Invoke Invoke-WimUtilDismCommand -ModuleName 'WIMUtil.Core' -Times 2 -Exactly -ParameterFilter { $Arguments -match '/Mount-Wim' }
+        Should -Invoke Invoke-WimUtilDismCommand -ModuleName 'WIMUtil.Core' -Times 2 -Exactly -ParameterFilter { $Arguments -match '/Mount-Wim' -and $Arguments -match 'WIMUtil\\Mount_' }
         Should -Invoke Invoke-WimUtilDismCommand -ModuleName 'WIMUtil.Core' -Times 2 -Exactly -ParameterFilter { $Arguments -match '/Add-Driver' }
         Should -Invoke Invoke-WimUtilDismCommand -ModuleName 'WIMUtil.Core' -Times 2 -Exactly -ParameterFilter { $Arguments -match '/Unmount-Wim' -and $Arguments -match '/Commit' }
         $messages.Count | Should -Be 2
@@ -339,6 +340,52 @@ Describe 'Invoke-WimUtilInstallImageInjection' {
     It 'throws when the install image is missing' {
         Remove-Item -LiteralPath (Join-Path $script:sources 'install.wim') -Force
         { Invoke-WimUtilInstallImageInjection -WorkingDirectory $script:work -DriversDir $script:drivers } | Should -Throw '*No install.wim or install.esd*'
+    }
+}
+
+Describe 'Get-WimUtilOscdimgPath' {
+    BeforeEach {
+        $script:root = Join-Path $TestDrive ("osc-" + [guid]::NewGuid().ToString('N'))
+        $script:bundled = Join-Path $script:root 'assets\executables\oscdimg.exe'
+        New-Item -ItemType Directory -Path (Split-Path -Parent $script:bundled) -Force | Out-Null
+        Set-Content -Path $script:bundled -Value 'bundled-exe'
+        $script:expectedHash = Get-WimUtilFileSha256 -Path $script:bundled
+
+        $script:cache = Join-Path $script:root 'cache\oscdimg.exe'
+        New-Item -ItemType Directory -Path (Split-Path -Parent $script:cache) -Force | Out-Null
+        Set-Content -Path $script:cache -Value 'cached-exe'
+
+        $script:adk = Join-Path $script:root 'adk\oscdimg.exe'
+        New-Item -ItemType Directory -Path (Split-Path -Parent $script:adk) -Force | Out-Null
+        Set-Content -Path $script:adk -Value 'adk-exe'
+    }
+
+    It 'prefers the hash-verified bundled copy' {
+        Get-WimUtilOscdimgPath -AppRoot $script:root -CachePath $script:cache -AdkPath $script:adk -ExpectedHash $script:expectedHash | Should -Be $script:bundled
+    }
+
+    It 'skips a bundled copy with the wrong hash and uses the matching cache' {
+        Set-Content -Path $script:cache -Value 'cached-match'
+        $cacheHash = Get-WimUtilFileSha256 -Path $script:cache
+        Get-WimUtilOscdimgPath -AppRoot $script:root -CachePath $script:cache -AdkPath $script:adk -ExpectedHash $cacheHash | Should -Be $script:cache
+    }
+
+    It 'falls back to the installed ADK copy when bundle and cache are unavailable' {
+        Remove-Item -LiteralPath $script:bundled -Force
+        Remove-Item -LiteralPath $script:cache -Force
+        Get-WimUtilOscdimgPath -AppRoot $script:root -CachePath $script:cache -AdkPath $script:adk -ExpectedHash $script:expectedHash | Should -Be $script:adk
+    }
+
+    It 'returns null when no copy is available' {
+        Remove-Item -LiteralPath $script:bundled -Force
+        Remove-Item -LiteralPath $script:cache -Force
+        Remove-Item -LiteralPath $script:adk -Force
+        Get-WimUtilOscdimgPath -AppRoot $script:root -CachePath $script:cache -AdkPath $script:adk -ExpectedHash $script:expectedHash | Should -BeNullOrEmpty
+    }
+
+    It 'builds a per-user cache path under WIMUtil' {
+        $cachePath = Get-WimUtilOscdimgCachePath
+        $cachePath | Should -Match 'WIMUtil\\oscdimg\.exe$'
     }
 }
 
