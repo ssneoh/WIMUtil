@@ -529,7 +529,7 @@
                                     FontStyle="Italic"
                                     Foreground="LightGray"
                                     IsReadOnly="True"
-                                    Text=" Extract and Add Drivers from Current Windows Installation" />
+                                    Text=" Extract drivers from this PC and inject them into the Windows image" />
                                 <Button
                                     x:Name="AddDriversToImageButton"
                                     Width="125"
