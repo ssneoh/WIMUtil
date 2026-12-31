@@ -946,20 +946,31 @@ if ($readerOperationSuccessful) {
         }
     }
     
-    function AddDriversToImage {
-        # Validate the working directory
+    function Add-DriversToInstallImage {
+        param (
+            [string]$DriversDir
+        )
+
+        # Validate prerequisites
         if (-not $Script:WorkingDirectory -or -not (Test-Path -Path $Script:WorkingDirectory)) {
             $message = "Error: Working directory is not set or does not exist. Please select and extract a Windows ISO first."
             SetStatusText -message $message -color $Script:ErrorColor -textBlock ([ref]$AddDriversStatusText)
             Write-Error $message
-            return $false
+            return 0
         }
 
         if (-not (Get-Command 'dism' -ErrorAction SilentlyContinue)) {
             $message = "DISM is not available. Please ensure it is installed."
             SetStatusText -message $message -color $Script:ErrorColor -textBlock ([ref]$AddDriversStatusText)
             Write-Error $message
-            return $false
+            return 0
+        }
+
+        if (-not $DriversDir -or -not (Test-Path -Path $DriversDir)) {
+            $message = "Drivers folder not found: $DriversDir"
+            SetStatusText -message $message -color $Script:ErrorColor -textBlock ([ref]$AddDriversStatusText)
+            Write-Error $message
+            return 0
         }
 
         # Locate the Windows installation image (prefer an existing WIM, otherwise use the ESD)
@@ -978,29 +989,12 @@ if ($readerOperationSuccessful) {
             $message = "No install.wim or install.esd was found in $sourcesDir. Please extract a Windows ISO first."
             SetStatusText -message $message -color $Script:ErrorColor -textBlock ([ref]$AddDriversStatusText)
             Write-Error $message
-            return $false
+            return 0
         }
 
-        $driversDir = Join-Path -Path $Script:WorkingDirectory -ChildPath 'Sources\$OEM$\$1\Drivers'
         $mountDir = Join-Path -Path (Split-Path -Parent $Script:WorkingDirectory) -ChildPath ('WIMMount_' + [guid]::NewGuid().ToString('N'))
 
-        # Step 1: Export drivers from the current Windows installation
-        if (-not (ExportDrivers)) {
-            SetStatusText -message "Error: Failed to export drivers from the current Windows installation." -color $Script:ErrorColor -textBlock ([ref]$AddDriversStatusText)
-            Write-Error "Error: Failed to export drivers."
-            return $false
-        }
-
-        $exportedDriverCount = @(Get-ChildItem -Path $driversDir -Recurse -Filter '*.inf' -File -ErrorAction SilentlyContinue).Count
-        if ($exportedDriverCount -eq 0) {
-            $message = "No driver packages were exported from the current Windows installation. Nothing was injected into the image."
-            SetStatusText -message $message -color $Script:ErrorColor -textBlock ([ref]$AddDriversStatusText)
-            Write-Error $message
-            return $false
-        }
-        Write-Host "Exported $exportedDriverCount driver package(s) to $driversDir."
-
-        # Step 2: Convert ESD to WIM if needed
+        # Convert ESD to WIM if needed
         if ($imageFile -imatch '\.esd$') {
             SetStatusText -message "Converting install.esd to install.wim..." -color $Script:NeutralColor -textBlock ([ref]$AddDriversStatusText)
             RefreshGUI
@@ -1008,20 +1002,20 @@ if ($readerOperationSuccessful) {
             if (-not $imageFile) {
                 SetStatusText -message "Error: Failed to convert ESD to WIM." -color $Script:ErrorColor -textBlock ([ref]$AddDriversStatusText)
                 Write-Error "Error: Failed to convert ESD to WIM."
-                return $false
+                return 0
             }
         }
 
-        # Step 3: Determine which image indexes to inject into
+        # Determine which image indexes to inject into
         $indexes = @(Get-WimImageIndexes -ImageFile $imageFile)
         if ($indexes.Count -eq 0) {
             $message = "Unable to determine the image indexes in $imageFile."
             SetStatusText -message $message -color $Script:ErrorColor -textBlock ([ref]$AddDriversStatusText)
             Write-Error $message
-            return $false
+            return 0
         }
 
-        # Step 4: Mount, inject, and commit each image index
+        # Mount, inject, and commit each image index
         $completedIndexes = 0
         foreach ($index in $indexes) {
             $position = $completedIndexes + 1
@@ -1035,7 +1029,7 @@ if ($readerOperationSuccessful) {
                 }
                 $mounted = $true
 
-                if (-not (AddDriversToDriverStore -DriverPath $driversDir -MountDir $mountDir)) {
+                if (-not (AddDriversToDriverStore -DriverPath $DriversDir -MountDir $mountDir)) {
                     throw "Failed to add drivers to image index $index."
                 }
 
@@ -1052,12 +1046,12 @@ if ($readerOperationSuccessful) {
                 $message = "Error injecting drivers into image index ${index}: $($_.Exception.Message)"
                 SetStatusText -message $message -color $Script:ErrorColor -textBlock ([ref]$AddDriversStatusText)
                 Write-Error $message
-                Write-Host "The exported drivers are still available in $driversDir."
-                return $false
+                Write-Host "The drivers are still available in $DriversDir."
+                return 0
             }
         }
 
-        # Step 5: Clean up the mount directory
+        # Clean up the mount directory
         if (Test-Path -Path $mountDir) {
             try {
                 Remove-Item -Path $mountDir -Recurse -Force -ErrorAction Stop
@@ -1068,6 +1062,33 @@ if ($readerOperationSuccessful) {
             }
         }
 
+        return $completedIndexes
+    }
+
+    function AddDriversToImage {
+        # Step 1: Export drivers from the current Windows installation
+        if (-not (ExportDrivers)) {
+            SetStatusText -message "Error: Failed to export drivers from the current Windows installation." -color $Script:ErrorColor -textBlock ([ref]$AddDriversStatusText)
+            Write-Error "Error: Failed to export drivers."
+            return $false
+        }
+
+        $driversDir = Join-Path -Path $Script:WorkingDirectory -ChildPath 'Sources\$OEM$\$1\Drivers'
+        $exportedDriverCount = @(Get-ChildItem -Path $driversDir -Recurse -Filter '*.inf' -File -ErrorAction SilentlyContinue).Count
+        if ($exportedDriverCount -eq 0) {
+            $message = "No driver packages were exported from the current Windows installation. Nothing was injected into the image."
+            SetStatusText -message $message -color $Script:ErrorColor -textBlock ([ref]$AddDriversStatusText)
+            Write-Error $message
+            return $false
+        }
+        Write-Host "Exported $exportedDriverCount driver package(s) to $driversDir."
+
+        # Step 2: Inject the exported drivers into every image index
+        $completedIndexes = Add-DriversToInstallImage -DriversDir $driversDir
+        if ($completedIndexes -le 0) {
+            return $false
+        }
+
         $message = "Drivers exported and injected into $completedIndexes image edition(s). Click Next to Continue."
         SetStatusText -message $message -color $Script:SuccessColor -textBlock ([ref]$AddDriversStatusText)
         $AddDriversToImageTextBox.Text = "Drivers injected into $completedIndexes image edition(s) and exported to Sources\`$OEM`$\`$1\Drivers"
@@ -1075,57 +1096,75 @@ if ($readerOperationSuccessful) {
         Write-Host "Driver injection process completed successfully! Injected into $completedIndexes image edition(s)."
         return $true
     }
-    
-    
-    # Working on this later
-    function AddRecommendedDrivers {
-        SetStatusText -message "Checking for driver directory..." -color $Script:SuccessColor -textBlock ([ref]$AddDriversStatusText)
-        RefreshGUI
-    
-        # Define driver directory with escaped $ symbols
-        $winpeDriverDir = "C:\WIMUtil\`$WinpeDriver`$"
-    
-        # Check if the directory exists; if not, create it
-        if (!(Test-Path -Path $winpeDriverDir)) {
-            New-Item -ItemType Directory -Path $winpeDriverDir | Out-Null
-            SetStatusText -message "Created driver directory: $winpeDriverDir" -color $Script:SuccessColor -textBlock ([ref]$AddDriversStatusText)
-            SetStatusText -message "Essential storage and network drivers added successfully." -color $Script:NeutralColor -textBlock ([ref]$AddRecDriversTextBox)
+
+    function AddDriversFromFolder {
+        # Validate the working directory
+        if (-not $Script:WorkingDirectory -or -not (Test-Path -Path $Script:WorkingDirectory)) {
+            $message = "Error: Working directory is not set or does not exist. Please select and extract a Windows ISO first."
+            SetStatusText -message $message -color $Script:ErrorColor -textBlock ([ref]$AddDriversStatusText)
+            Write-Error $message
+            return $false
+        }
+
+        if (-not (Get-Command 'dism' -ErrorAction SilentlyContinue)) {
+            $message = "DISM is not available. Please ensure it is installed."
+            SetStatusText -message $message -color $Script:ErrorColor -textBlock ([ref]$AddDriversStatusText)
+            Write-Error $message
+            return $false
+        }
+
+        # Ask the user to select a folder containing driver packages (.inf files)
+        $selectedFolder = SelectLocation -Mode "Folder" -Title "Select a folder containing driver files (.inf)"
+        if (-not $selectedFolder) {
+            Write-Host "No driver folder selected."
+            return $false
+        }
+
+        $folderDriverCount = @(Get-ChildItem -Path $selectedFolder -Recurse -Filter '*.inf' -File -ErrorAction SilentlyContinue).Count
+        if ($folderDriverCount -eq 0) {
+            $message = "No .inf driver files were found in the selected folder: $selectedFolder"
+            SetStatusText -message $message -color $Script:ErrorColor -textBlock ([ref]$AddDriversStatusText)
+            Write-Error $message
+            return $false
+        }
+        Write-Host "Found $folderDriverCount driver package(s) in $selectedFolder."
+
+        # Stage the driver folder at the media root, where Windows Setup looks for storage/network drivers
+        $winpeDriverDir = Join-Path -Path $Script:WorkingDirectory -ChildPath '$WinpeDriver$'
+        try {
+            SetStatusText -message "Copying drivers to `$WinpeDriver`$..." -color $Script:NeutralColor -textBlock ([ref]$AddDriversStatusText)
             RefreshGUI
-        }
-    
-        # Placeholder URLs for downloading drivers
-        $driverURLs = @(
-            "https://github.com/yourrepo/IRSTdriver.zip",
-            "https://github.com/yourrepo/VMDdriver.zip",
-            "https://github.com/yourrepo/WiFidriver.zip"
-        )
-    
-        # Download each driver file
-        foreach ($url in $driverURLs) {
-            try {
-                $fileName = [System.IO.Path]::GetFileName($url)
-                $destinationPath = Join-Path -Path $winpeDriverDir -ChildPath $fileName  
-                SetStatusText -message "Downloading $fileName..." -color $Script:SuccessColor -textBlock ([ref]$AddDriversStatusText)
-
-                RefreshGUI
-    
-                (New-Object System.Net.WebClient).DownloadFile($url, $destinationPath)
-                SetStatusText -message "$fileName downloaded successfully." -color $Script:SuccessColor -textBlock ([ref]$AddDriversStatusText)
-
-                RefreshGUI
+            if (Test-Path -Path $winpeDriverDir) {
+                Remove-Item -Path $winpeDriverDir -Recurse -Force -ErrorAction Stop
             }
-            catch {
-                SetStatusText -message "Error downloading ${fileName}: $($_)" -color $Script:ErrorColor -textBlock ([ref]$AddDriversStatusText)
-
-                RefreshGUI
+            New-Item -ItemType Directory -Path $winpeDriverDir -Force | Out-Null
+            foreach ($item in @(Get-ChildItem -Path $selectedFolder -Force -ErrorAction Stop)) {
+                Copy-Item -Path $item.FullName -Destination $winpeDriverDir -Recurse -Force -ErrorAction Stop
             }
         }
-    
-        SetStatusText -message "All recommended drivers added successfully." -color $Script:SuccessColor -textBlock ([ref]$AddDriversStatusText)
+        catch {
+            $message = "Error copying drivers to `$WinpeDriver`$: $($_.Exception.Message)"
+            SetStatusText -message $message -color $Script:ErrorColor -textBlock ([ref]$AddDriversStatusText)
+            Write-Error $message
+            return $false
+        }
+        Write-Host "Copied $folderDriverCount driver package(s) to $winpeDriverDir."
 
+        # Inject the staged drivers into every image index
+        $completedIndexes = Add-DriversToInstallImage -DriversDir $winpeDriverDir
+        if ($completedIndexes -le 0) {
+            return $false
+        }
+
+        $message = "Folder drivers copied to `$WinpeDriver`$ and injected into $completedIndexes image edition(s). Click Next to Continue."
+        SetStatusText -message $message -color $Script:SuccessColor -textBlock ([ref]$AddDriversStatusText)
+        $AddRecDriversTextBox.Text = "Drivers injected into $completedIndexes image edition(s) from folder: $selectedFolder"
         RefreshGUI
+        Write-Host "Folder driver injection completed successfully! Injected into $completedIndexes image edition(s)."
+        return $true
     }
-
+    
+    
     # Function to get the SHA-256 hash of a file
     function Get-FileHashValue {
         param (
@@ -1347,7 +1386,7 @@ if ($readerOperationSuccessful) {
     $DownloadUWXMLButton.Add_Click({ DownloadUWXML })
     $SelectXMLFileButton.Add_Click({ SelectXMLFile })
     $AddDriversToImageButton.Add_Click({ AddDriversToImage })
-    $AddRecDriversButton.Add_Click({ AddRecommendedDrivers })
+    $AddRecDriversButton.Add_Click({ AddDriversFromFolder })
     $GetoscdimgButton.Add_Click({ DownloadOscdimg })
     $SelectISOLocationButton.Add_Click({ SelectNewISOLocation })
     $CreateISOButton.Add_Click({ CreateISO })

@@ -11,7 +11,7 @@ The **Windows Installation Media Utility** (*not .WIM - Windows Imaging Format U
 - **Select Windows 10/11 ISO File** from your computer
 - **Extract the ISO** to a working directory (requires at least 10 GB of free space)
 - **Add `autounattend.xml` Answer File** — either the latest UnattendedWinstall file or your own custom file
-- **Extract and Inject Drivers** from the current Windows installation into the installation media
+- **Extract and Inject Drivers** from the current Windows installation, or add drivers from a folder you choose, into the installation media
 - **Create New ISO File** with [`oscdimg.exe`](https://docs.microsoft.com/en-us/windows-hardware/manufacture/desktop/oscdimg-command-line-options), downloaded automatically and verified with a SHA-256 hash
 - **Cleanup on Exit** — optionally delete the working directory to free up space
 
@@ -59,7 +59,7 @@ Once launched, **WIMUtil** guides you through a four-part wizard:
 
 3. **Add Drivers**:
    - **Extract drivers from this PC and inject them into the Windows image**: exports the drivers from the current PC with DISM to `Sources\$OEM$\$1\Drivers` in the working directory and injects them into every edition (image index) of `sources\install.wim`. If the ISO uses `install.esd`, it is converted to `install.wim` first. This step can take several minutes.
-   - **Add Recommended Storage and Network Drivers (IRST, VMD, Wi-Fi, etc.)**: not available yet — the option is disabled ("Coming Soon") in the UI.
+   - **Select and add drivers from a folder on your computer**: select a folder containing driver packages (`.inf` files). The folder is copied to `$WinpeDriver$` at the root of the installation media (where Windows Setup looks for storage and network drivers) and injected into every edition (image index) of `sources\install.wim`. You supply the drivers yourself (for example from your PC or motherboard vendor), so no third-party driver packages are redistributed with WIMUtil.
 
 4. **Create New ISO**:
    - WIMUtil checks for `oscdimg.exe` under `C:\Program Files (x86)\Windows Kits\10\Assessment and Deployment Kit\Deployment Tools\amd64\Oscdimg`. If it is missing, WIMUtil downloads it from the repository and verifies its SHA-256 hash before using it.
@@ -94,7 +94,7 @@ Once your bootable ISO is created, it can be used to install Windows on a Virtua
 - The script fetches its configuration, XAML GUI, and `oscdimg.exe` from `ssneoh/WIMUtil` on the branch being run (`main` by default). To test another branch or a local configuration file, run the script with `-Branch <name>` or `-ConfigUrl <path-or-url>`.
 - `config/wimutil-settings.json` contains the URLs for the XAML GUI and `oscdimg.exe`, the expected SHA-256 hash of each file (`xamlHash`, `expectedHash`), and is verified before use. Whenever `xaml/WIMUtilGUI.xaml` or `assets/executables/oscdimg.exe` changes, update the matching hash in the same commit.
 - Run `tests/Validate-Repo.ps1` locally before committing to check script syntax, configuration keys, file hashes, and that no upstream WIMUtil URLs remain.
-- Driver actions run `dism.exe` and require Administrator rights. Offline injection targets `sources\install.wim` (converting `install.esd` first) for every image index; `sources\boot.wim` is not modified yet, so drivers needed during Windows Setup itself (e.g. storage controllers) are only covered by the exported `Sources\$OEM$\$1\Drivers` folder and future recommended-driver support.
+- Driver actions run `dism.exe` and require Administrator rights. Offline injection targets `sources\install.wim` (converting `install.esd` first) for every image index. Drivers added from a folder are also staged at the media root in `$WinpeDriver$` so Windows Setup can detect storage and network hardware before installation; `sources\boot.wim` itself is not modified.
 
 ## Original Project & Community
 

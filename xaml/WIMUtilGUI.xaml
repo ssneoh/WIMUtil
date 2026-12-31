@@ -540,7 +540,7 @@
                                     FontWeight="SemiBold"
                                     Style="{StaticResource PrimaryButtonStyle}" />
                             </DockPanel>
-                            <!--  Option 2: Add Recommended Drivers in a Box  -->
+                            <!--  Option 2: Add Drivers from a Folder in a Box  -->
                             <DockPanel
                                 Margin="0,20,0,10"
                                 HorizontalAlignment="Left"
@@ -556,16 +556,15 @@
                                     FontStyle="Italic"
                                     Foreground="LightGray"
                                     IsReadOnly="True"
-                                    Text=" Add Recommended Storage and Network Drivers (IRST, VMD, WiFi etc.)" />
+                                    Text=" Select and add drivers from a folder on your computer" />
                                 <Button
                                     x:Name="AddRecDriversButton"
                                     Width="125"
                                     Height="30"
                                     HorizontalAlignment="Right"
                                     VerticalAlignment="Center"
-                                    Content="Coming Soon"
+                                    Content="Add Folder"
                                     FontWeight="SemiBold"
-                                    IsEnabled="False"
                                     Style="{StaticResource PrimaryButtonStyle}" />
                             </DockPanel>
                         </StackPanel>
